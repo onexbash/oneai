@@ -17,8 +17,11 @@ only the copy steps run with `sudo` (password prompt). Run the installer itself 
 with `sudo`. Without root: `ONEAI_PREFIX=$HOME/.local`.
 
 `install.sh` ends with `oneai global`, which keeps the global layer in `$CLAUDE_CONFIG_DIR`
-current: the four helper agents and a marked workflow block in your `CLAUDE.md` (nothing else
-there is touched). It shows every change as a diff, asks once, keeps `*.oneai-bak` backups and writes
+current: the four helper agents, a marked workflow block in your `CLAUDE.md` and the
+`prefer-builtin-tools.sh` hook, registered once in `settings.json` (nothing else there is touched).
+The hook denies Bash commands that only duplicate Read, Edit or Write (`cat f`, `sed -n`, `sed -i`,
+`echo > f`) and names the tool; search and filters on command output stay allowed, and
+`# bash-fallback: <reason>` lets a command through (file changes then ask you). It shows every change as a diff, asks once, keeps `*.oneai-bak` backups and writes
 through symlinks. Run `oneai global` again after pulling a new oneai version.
 
 Needs `git claude tuios wt jq just`; recommends `lazygit nvim glow shellcheck shfmt`.
@@ -29,7 +32,7 @@ Needs `git claude tuios wt jq just`; recommends `lazygit nvim glow shellcheck sh
 
 | Layer | Location | Files |
 |---|---|---|
-| Global | `$CLAUDE_CONFIG_DIR` (default `~/.claude`) | `agents/{explorer,output-reader,test-writer,doc-writer}.md`; in your own `CLAUDE.md` only the `oneai:begin/end workflow` block. Source: `share/oneai/global/` |
+| Global | `$CLAUDE_CONFIG_DIR` (default `~/.claude`) | `agents/{explorer,output-reader,test-writer,doc-writer}.md`, `hooks/prefer-builtin-tools.sh`; in your own `CLAUDE.md` only the `oneai:begin/end workflow` block, in `settings.json` only that hook's `PreToolUse` entry. Source: `share/oneai/global/` |
 | Project | `<repo>/` | `CLAUDE.md` (verify command, test and docs paths, lessons), `justfile`, `.claude/settings.json` (narrow allow rules, format + Stop hooks), `.claude/hooks/*.sh`, `.config/wt.toml` or `$WORKTRUNK_PROJECT_CONFIG_PATH` (Worktrunk hooks), `.worktreeinclude` |
 | Worktrunk user config | `$WORKTRUNK_CONFIG_PATH` (default `~/.config/worktrunk/config.toml`) | `worktree-path = "{{ repo_path }}/.worktrees/{{ branch \| sanitize }}"`: side agents' worktrees live inside the repo (`/.worktrees/` is gitignored), so Jarvis can read and review them without extra permissions |
 | Project, not committed | main checkout | `STATE.md`, `STATE-archive.md`, `.claude/metrics.csv`, `.claude/settings.local.json` |

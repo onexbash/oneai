@@ -82,6 +82,37 @@ gsed -i 's/^<!-- oneai:begin workflow.*/<!-- oneai:begin workflow (old wording) 
 check "global: reworded markers replaced, not duplicated" test "$(grep -c '^## Workflow' "$t/dot/CLAUDE.md")" = 1
 rm -rf "$t/cfg/agents"
 
+# --- prefer-builtin-tools hook: installed, registered once, decisions ---
+hk="$t/cfg/hooks/prefer-builtin-tools.sh"
+# shellcheck disable=SC2016
+hcmd='bash "$CLAUDE_CONFIG_DIR/hooks/prefer-builtin-tools.sh"' # literal, not expanded
+hooks_n() { jq "[.hooks.PreToolUse[]? | select(.matcher == \"Bash\") | .hooks[]? | select(.command == \$c)] | length" --arg c "$hcmd" "$t/dot/settings.json"; }
+check "global: hook script installed, identical to shipped" cmp -s "$here/share/oneai/global/hooks/prefer-builtin-tools.sh" "$hk"
+check "global: settings.json has exactly one Bash PreToolUse hook" test "$(hooks_n)" = 1
+check "global: settings.json keeps other keys" \
+  jq -e '.enabledPlugins["worktrunk@worktrunk"] == true and .statusLine.command == "tuios x"' "$t/dot/settings.json"
+check "global: settings.json is a symlink after hook merge" test -L "$t/cfg/settings.json"
+hook_raw() { bash "$hk" 2>/dev/null | jq -r '.hookSpecificOutput.permissionDecision // empty' || echo ERR; }
+hook() { jq -nc --arg c "$1" '{tool_input:{command:$c}}' | hook_raw; }
+heredoc=$'cat <<\'EOF\' > f.txt\nhello\nEOF'
+for c in 'cat README.md' 'head -n 50 bin/oneai' 'tail -20 README.md' 'cat README.md | grep x' 'nl -ba f.sh' \
+  "sed -n '1,40p' f" "awk 'NR<10' f" "sed -i 's/a/b/' f" "perl -pi -e 's/a/b/' f" 'echo hi > out.txt' \
+  "printf 'x' >> out.txt" "$heredoc" 'echo x | tee f.txt' 'cd sub && cat f' 'FOO=1 cat f' \
+  "sed -n '1,40p' f  # bash-fallback: viewing never qualifies" "awk 'NR<10' f | head" \
+  "find . -name '*.md' -exec cat {} \\;" "find . -name '*.txt' | xargs sed -i 's/a/b/'" \
+  "for f in *.md; do cat \"\$f\"; done" 'if true; then head -5 f; fi'; do
+  check "hook denies: ${c%%$'\n'*}" test "$(hook "$c")" = deny
+done
+for c in 'just verify 2>&1 | tail -20' 'git log | head' 'cat f | jq .' 'tail -f log.txt' 'cat a b > c' 'grep -rn foo .' \
+  "find . -name '*.go'" 'ls -la' 'echo hi' 'echo hi > /dev/null' 'git commit -m "cat README.md"' \
+  "awk '{s+=\$1} END {print s}' f  # bash-fallback: sums a column" "find . -iname '*.md' -exec grep -l foo {} +" \
+  'git grep -n foo'; do
+  check "hook passes: $c" test "$(hook "$c")" = "" -a -f "$hk"
+done
+check "hook passes: empty JSON" test "$(echo '{}' | hook_raw)" = "" -a -f "$hk"
+check "hook asks: fallback comment on sed -i" \
+  test "$(hook "sed -i 's/a/b/' f  # bash-fallback: Edit cannot do this here")" = ask
+
 repo="$t/myproj"
 git init -q "$repo"
 git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m init
@@ -160,6 +191,10 @@ check "uninstall keeps metrics" test -s "$repo/.claude/metrics.csv"
 check "uninstall removes the workflow block, keeps own text" \
   bash -c "! grep -q oneai:begin '$t/dot/CLAUDE.md' && grep -q '^- my rule' '$t/dot/CLAUDE.md'"
 check "uninstall keeps settings.json a symlink" test -L "$t/cfg/settings.json"
+check "uninstall removes the hook script" test ! -e "$hk"
+check "uninstall removes the hook entry" test "$(hooks_n)" = 0
+check "uninstall keeps other settings" \
+  jq -e '.enabledPlugins["worktrunk@worktrunk"] == true and .statusLine.command == "tuios x"' "$t/dot/settings.json"
 
 if command -v shellcheck >/dev/null; then check "bin/oneai passes shellcheck" shellcheck "$oneai"; fi
 

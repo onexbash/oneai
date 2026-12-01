@@ -295,10 +295,21 @@ with_block() {
     }' "$file"
 }
 
+# oneai's PreToolUse hook entry in settings.json; $CLAUDE_CONFIG_DIR stays literal for Claude Code to expand.
+# shellcheck disable=SC2016
+HOOK_CMD='bash "$CLAUDE_CONFIG_DIR/hooks/prefer-builtin-tools.sh"'
+has_hook() { jq -e --arg c "$HOOK_CMD" 'any(.hooks.PreToolUse[]?.hooks[]?; .command == $c)' "$1" >/dev/null 2>&1; }
+
 # global_render DIR: write the desired global files to DIR; print "RENDERED<TAB>TARGET" per file.
 global_render() {
-  local out="$1" f
+  local out="$1" f settings="$CLAUDE_CFG/settings.json"
   for f in "$SHARE"/global/agents/*.md; do printf '%s\t%s\n' "$f" "$CLAUDE_CFG/agents/$(basename "$f")"; done
+  for f in "$SHARE"/global/hooks/*.sh; do printf '%s\t%s\n' "$f" "$CLAUDE_CFG/hooks/$(basename "$f")"; done
+  if ! has_hook "$settings"; then
+    [ -e "$settings" ] || settings=/dev/null
+    jq -n --arg c "$HOOK_CMD" '(input? // {}) | .hooks.PreToolUse += [{matcher: "Bash", hooks: [{type: "command", command: $c, timeout: 5}]}]' \
+      "$settings" >"$out/settings.json" && printf '%s\t%s\n' "$out/settings.json" "$CLAUDE_CFG/settings.json"
+  fi
   if with_block "$CLAUDE_CFG/CLAUDE.md" 1 >"$out/CLAUDE.md"; then
     printf '%s\t%s\n' "$out/CLAUDE.md" "$CLAUDE_CFG/CLAUDE.md"
   else
@@ -338,6 +349,17 @@ setup_global() {
 uninstall_global() {
   local f tmp
   for f in "$SHARE"/global/agents/*.md; do drop_file "$f" "$CLAUDE_CFG/agents/$(basename "$f")"; done
+  for f in "$SHARE"/global/hooks/*.sh; do drop_file "$f" "$CLAUDE_CFG/hooks/$(basename "$f")"; done
+  if has_hook "$CLAUDE_CFG/settings.json" && ask "Remove oneai's hook from ${CLAUDE_CFG/#"$HOME"/\~}/settings.json?"; then
+    tmp="$(mktemp)"
+    jq --arg c "$HOOK_CMD" '.hooks.PreToolUse |= map(.hooks |= map(select(.command != $c)) | select(.hooks != []))
+      | if .hooks.PreToolUse == [] then del(.hooks.PreToolUse) else . end
+      | if .hooks == {} then del(.hooks) else . end' "$CLAUDE_CFG/settings.json" >"$tmp"
+    cp "$CLAUDE_CFG/settings.json" "$CLAUDE_CFG/settings.json.oneai-bak"
+    cat "$tmp" >"$CLAUDE_CFG/settings.json"
+    rm -f "$tmp"
+    log_ok "removed the hook from settings.json (backup: settings.json.oneai-bak)"
+  fi
   if grep -q "^$BLOCK_BEGIN" "$CLAUDE_CFG/CLAUDE.md" 2>/dev/null &&
     ask "Remove oneai's workflow block from ${CLAUDE_CFG/#"$HOME"/\~}/CLAUDE.md?"; then
     tmp="$(mktemp)"

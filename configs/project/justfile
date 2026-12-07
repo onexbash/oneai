@@ -1,7 +1,0 @@
-# Full verify: format, lint, types, build, all tests, security. Before every merge.
-verify:
-    bash .claude/hooks/checks.sh full
-
-# Fast checks on changed files; the Stop hook runs them after every turn.
-fast:
-    bash .claude/hooks/checks.sh fast

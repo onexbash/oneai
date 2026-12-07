@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
-# oneai: set up Jarvis (one main Claude Code session) + optional side agents
-# (Worktrunk worktrees) for a repository, and create its TUIOS session.
-# See `oneai --help`.
+# oneai: one main Claude Code session (Jarvis) plus parallel agents in worktrunk worktrees,
+# inside a TUIOS session per project. `oneai --init` sets up the config, `oneai` opens the session.
+# Portable: bash 3.2 (macOS) and Linux.
 set -euo pipefail
 
-ONEAI_VERSION="0.2.0"
-
-# ---------------------------------------------------------------- basics ---
+ONEAI_VERSION="0.3.0"
 
 src="$0"
 while [ -L "$src" ]; do
@@ -15,15 +13,14 @@ while [ -L "$src" ]; do
   case "$src" in /*) ;; *) src="$d/$src" ;; esac
 done
 SELF="$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")"
-SHARE="${ONEAI_SHARE:-$(dirname "$(dirname "$SELF")")/share/oneai}"
+CONFIGS="$(dirname "$(dirname "$SELF")")/configs"
 CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-MARKER="oneai-managed"
-# Where Worktrunk reads project hooks; relative paths resolve from the worktree root.
-WT_PROJECT_CONFIG="${WORKTRUNK_PROJECT_CONFIG_PATH:-.config/wt.toml}"
+STATE_DIR="${ONEAI_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/oneai}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+WT_CONFIG=".claude/wt.toml"
+WT_PATH='{{ repo_path }}/worktrees/{{ branch | sanitize }}'
 
-DRY=0
-YES=0
-ATTACH=1
+YES=0 ATTACH=1 CHECK=0 INCOMPLETE=0 GLOBAL_ONLY=0 TARGET=.
 
 # -- TTY STYLES -- #
 # shellcheck disable=SC2034 # shared style block: not every script uses every style
@@ -97,29 +94,162 @@ die() {
   log_err "$@"
   exit 1
 }
+have() { command -v "$1" >/dev/null 2>&1; }
+tilde() { printf '%s' "${1/#"$HOME"/\~}"; }
+tty_ok() { { : </dev/tty; } 2>/dev/null; }
+slugify() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-40; }
 
-# run CMD...: execute, or only print it with --dry-run.
-# stderr: callers send the command's own output to /dev/null.
-run() { if [ "$DRY" -eq 1 ]; then log_skip "dry-run: $*" >&2; else "$@"; fi; }
-
-# ask QUESTION: y/n on the terminal. --yes answers yes, --dry-run and no terminal answer no.
+# ask QUESTION: y/n on the terminal (also under curl | bash). --yes answers yes; no terminal answers no.
 ask() {
   local answer=""
-  if [ "$DRY" -eq 1 ]; then
-    log_skip "dry-run: would ask: $1"
+  [ "$YES" -eq 0 ] || return 0
+  if ! tty_ok; then
+    log_skip "no terminal, answered no: $1"
     return 1
   fi
-  [ "$YES" -eq 1 ] && return 0
-  { : </dev/tty; } 2>/dev/null || return 1
-  # Prompt and answer on the terminal, even when stdin is a pipe (curl | bash) or stderr is redirected.
   input_yn answer "$1" </dev/tty 2>/dev/tty || return 1
   case "$answer" in y | Y | yes) return 0 ;; *) return 1 ;; esac
 }
 
-# tu ARGS...: tuios, optionally against a separate daemon (ONEAI_TUIOS_SERVER, used by the tests).
-tu() { if [ -n "${ONEAI_TUIOS_SERVER:-}" ]; then tuios --server "$ONEAI_TUIOS_SERVER" "$@"; else tuios "$@"; fi; }
-have() { command -v "$1" >/dev/null 2>&1; }
-slugify() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-40; }
+# backup FILE: copy it to $ONEAI_STATE_DIR/backups/<run>/<absolute path> before it changes.
+backup() {
+  [ -e "$1" ] || return 0
+  local abs
+  abs="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
+  mkdir -p "$STATE_DIR/backups/$STAMP$(dirname "$abs")"
+  cp "$1" "$STATE_DIR/backups/$STAMP$abs"
+}
+
+# put RENDERED TARGET: the "set up" rule. Missing: create. Different: diff, ask, back up, replace.
+# Writes with `cat >`, so a symlinked target (dotfiles) stays a link.
+# CHECK=1 (plain `oneai`): only notes what is missing.
+put() {
+  local src="$1" dst="$2"
+  if [ ! -e "$dst" ]; then
+    if [ "$CHECK" -eq 1 ]; then
+      INCOMPLETE=1
+      log_warn "missing: $(tilde "$dst")"
+      return 0
+    fi
+    mkdir -p "$(dirname "$dst")"
+    cat "$src" >"$dst"
+    log_ok "created $(tilde "$dst")"
+    return 0
+  fi
+  if [ "$CHECK" -eq 1 ] || cmp -s "$src" "$dst"; then return 0; fi
+  log_info "$(tilde "$dst") differs from oneai's version:"
+  diff -u "$dst" "$src" | tail -n +3 | head -n 80 >&2 || true
+  if ask "Replace $(tilde "$dst") (backup in $(tilde "$STATE_DIR")/backups)?"; then
+    backup "$dst"
+    cat "$src" >"$dst"
+    log_ok "updated $(tilde "$dst")"
+  else
+    log_skip "kept $(tilde "$dst")"
+  fi
+}
+
+# merge_json FRAGMENT TARGET: TARGET plus what FRAGMENT adds (allow/deny rules, env, hook entries;
+# a hook counts as present when an entry runs the same script). Nothing else changes.
+# shellcheck disable=SC2016 # jq program, not shell
+MERGE='
+def key: ((.hooks[0].command? // "") | capture("(?<s>[^/\"]+\\.sh)").s) // tostring;
+$f[0] as $f
+| reduce ("allow", "deny") as $p (.; if $f.permissions[$p] then .permissions[$p] = ((.permissions[$p] // []) as $a
+    | $a + [$f.permissions[$p][] | select(. as $x | any($a[]; . == $x) | not)]) else . end)
+| if $f.env then .env = ($f.env + (.env // {})) else . end
+| if $f.hooks then .hooks = (reduce ($f.hooks | to_entries[]) as $e (.hooks // {};
+    .[$e.key] = ((.[$e.key] // []) as $cur
+      | $cur + [$e.value[] | select(key as $k | any($cur[]; key == $k) | not)]))) else . end'
+merge_json() {
+  local frag="$1" dst="$2" tmp
+  tmp="$(mktemp)"
+  if [ -e "$dst" ]; then
+    jq --slurpfile f "$frag" "$MERGE" "$dst" >"$tmp" || die "$(tilde "$dst") is not valid JSON"
+    if [ "$(jq -S . "$dst")" = "$(jq -S . "$tmp")" ]; then
+      rm -f "$tmp"
+      return 0
+    fi
+    if [ "$CHECK" -eq 1 ]; then
+      INCOMPLETE=1
+      log_warn "$(tilde "$dst") lacks oneai's entries"
+      rm -f "$tmp"
+      return 0
+    fi
+  else
+    jq . "$frag" >"$tmp"
+  fi
+  put "$tmp" "$dst"
+  rm -f "$tmp"
+}
+
+# ------------------------------------------------------------------ tools ---
+
+deps() { # init|run
+  local t miss="" hint=""
+  for t in git jq just; do have "$t" || miss="$miss $t"; done
+  if [ "$1" = run ]; then for t in claude tuios wt; do have "$t" || miss="$miss $t"; done; fi
+  [ -n "$miss" ] || return 0
+  for t in $miss; do
+    case $t in
+      git) hint="$hint; brew install git" ;;
+      claude) hint="$hint; brew install --cask claude-code" ;;
+      wt) hint="$hint; mise use -g worktrunk" ;;
+      *) hint="$hint; mise use -g $t" ;;
+    esac
+  done
+  die "missing:$miss  ->  ${hint#; }"
+}
+
+# ------------------------------------------------------------ global layer ---
+
+setup_global() {
+  local tmp f ref="$CLAUDE_CFG"
+  # hook commands name $HOME, not the expanded path, so a synced dotfile works on every machine
+  case "$ref" in "$HOME"/*) ref="\$HOME${ref#"$HOME"}" ;; esac
+  tmp="$(mktemp)"
+  put "$CONFIGS/global/rules/oneai.md" "$CLAUDE_CFG/rules/oneai.md"
+  for f in "$CONFIGS"/global/hooks/*; do put "$f" "$CLAUDE_CFG/hooks/${f##*/}"; done
+  sed "s|@CFG@|$ref|g" "$CONFIGS/global/settings.json" >"$tmp"
+  merge_json "$tmp" "$CLAUDE_CFG/settings.json"
+  rm -f "$tmp"
+  [ "$CHECK" -eq 0 ] || return 0
+  legacy_global
+  tuios_integration
+}
+
+# shortcut: one-off migration from oneai 0.2 (CLAUDE.md block, helper agents); delete once every machine ran it.
+legacy_global() {
+  local md="$CLAUDE_CFG/CLAUDE.md" tmp a old=""
+  if grep -q '^<!-- oneai:begin workflow' "$md" 2>/dev/null && grep -q '^<!-- oneai:end workflow' "$md"; then
+    tmp="$(mktemp)"
+    awk '/^<!-- oneai:begin workflow/ { s = 1 } !s { print } /^<!-- oneai:end workflow/ { s = 0 }' "$md" >"$tmp"
+    log_info "oneai 0.2's workflow block in CLAUDE.md is replaced by rules/oneai.md"
+    put "$tmp" "$md"
+    rm -f "$tmp"
+  fi
+  for a in explorer output-reader test-writer doc-writer; do
+    if grep -qs oneai-managed "$CLAUDE_CFG/agents/$a.md"; then old="$old $a"; fi
+  done
+  if [ -n "$old" ] && ask "Remove oneai 0.2's helper agents ($old) from $(tilde "$CLAUDE_CFG")/agents?"; then
+    for a in $old; do
+      backup "$CLAUDE_CFG/agents/$a.md"
+      rm -f "$CLAUDE_CFG/agents/$a.md"
+    done
+    log_ok "removed:$old"
+  fi
+}
+
+tuios_integration() {
+  have tuios || return 0
+  if grep -q 'installed, current' <<<"$(tuios integration status claude-code 2>/dev/null)"; then return 0; fi
+  log_warn "TUIOS Claude Code integration missing or outdated: agent questions and approvals won't reach the TUIOS Inbox"
+  if ask "Run 'tuios integration install claude-code --statusline' (edits $(tilde "$CLAUDE_CFG")/settings.json)?"; then
+    backup "$CLAUDE_CFG/settings.json"
+    tuios integration install claude-code --statusline || log_warn "install failed"
+  fi
+}
+
+# ----------------------------------------------------------- project layer ---
 
 # project_from DIR: sets ROOT (this checkout), MAIN (main checkout), SESSION (TUIOS session name).
 project_from() {
@@ -128,387 +258,218 @@ project_from() {
   SESSION="$(basename "$MAIN" | sed 's/[^A-Za-z0-9_-]/-/g')"
 }
 
-# ------------------------------------------------------------------ help ---
-
-usage() {
-  cat <<EOF
-oneai $ONEAI_VERSION: Jarvis + side agents for Claude Code, TUIOS and Worktrunk.
-
-Usage:
-  oneai [options] [REPO]             Set up the global layer and REPO (default: .), open its TUIOS session
-  oneai global [--dry-run] [--yes]   Only the global layer (install.sh runs this)
-  oneai side [--model M] BRANCH PROMPT
-                                     Start a side agent: new Worktrunk worktree + Claude Code
-                                     on TUIOS workspace 4 (limit: ONEAI_SIDE_MAX, default 1)
-  oneai metrics log|summary|sessions See 'oneai metrics --help'
-
-Options:
-  --dry-run     Show what would happen, change nothing
-  --uninstall   Remove what oneai created in REPO and in the global layer
-  --yes         Answer yes to every question (edited files are still kept as .oneai-bak)
-  --no-attach   Don't attach to the TUIOS session
-  -h, --help    This help;  -V, --version
-
-What setup writes (never overwrites silently):
-  Global layer (\$CLAUDE_CONFIG_DIR = $CLAUDE_CFG): all pending changes shown as diffs,
-  applied after one question, symlinked files written through (they stay links):
-    agents/explorer.md, output-reader.md, test-writer.md, doc-writer.md
-    CLAUDE.md: the block between "<!-- oneai:begin workflow" and "<!-- oneai:end workflow -->"
-  Project layer (REPO):
-    CLAUDE.md, justfile, .claude/settings.json, .claude/hooks/{checks,format,stop-check}.sh,
-    $WT_PROJECT_CONFIG (WORKTRUNK_PROJECT_CONFIG_PATH), .worktreeinclude, STATE.md (main checkout), .mcp.json (frontends only),
-    missing .gitignore lines
-    Files you edit (CLAUDE.md, STATE.md, justfile, settings.json, checks.sh, Worktrunk config,
-    .worktreeinclude) are only created when missing. format.sh, stop-check.sh and .mcp.json
-    are kept in sync with the templates: differences are shown as a diff and asked about.
-  Every created file carries the marker "$MARKER" (except JSON: compared with the template).
-  --uninstall deletes unchanged ones and moves edited ones to <file>.oneai-bak.
-
-TUIOS session (named after the repo):
-  1 Coding      lazygit / shell | nvim (70%)
-  2 Jarvis      Claude Code (70%) | STATE.md live / wt list live
-  3 Logstream   two shells, 50/50
-  4 Side agents panes started with 'oneai side'
-
-Worktree trust: Claude Code keys trust on the main checkout's root, so worktrees of a
-trusted repo need no extra trust entry. oneai never writes ~/.claude.json.
-
-Environment: CLAUDE_CONFIG_DIR, ONEAI_SHARE (templates), ONEAI_SIDE_MAX,
-ONEAI_TUIOS_SERVER (separate tuios daemon, for tests),
-WORKTRUNK_PROJECT_CONFIG_PATH (where the Worktrunk project hooks go, as wt reads it).
-
-Worktrees: side agents' worktrees belong inside the repo, so Jarvis can read them:
-worktree-path = "{{ repo_path }}/.worktrees/{{ branch | sanitize }}" in the Worktrunk user
-config (/.worktrees/ is added to .gitignore).
-EOF
-}
-
-# ------------------------------------------------------------------ deps ---
-
-cmd_deps() {
-  local t req="" opt=""
-  for t in git claude tuios wt jq just; do have "$t" || req="$req $t"; done
-  for t in lazygit nvim glow shellcheck shfmt; do have "$t" || opt="$opt $t"; done
-  [ -z "$opt" ] || log_warn "missing (recommended):$opt  ->  brew install$opt"
-  [ -z "$req" ] || die "missing (required):$req"
-  log_ok "required tools found"
-
-  if tuios integration status claude-code 2>&1 | grep -q 'installed, current'; then
-    log_ok "TUIOS Claude Code integration installed"
-  else
-    log_warn "TUIOS Claude Code integration missing or outdated: questions and approvals won't reach the Inbox"
-    if ask "Run 'tuios integration install claude-code --statusline' now?"; then
-      run tuios integration install claude-code --statusline || log_warn "install failed"
-    fi
-  fi
-  if jq -e '.enabledPlugins["worktrunk@worktrunk"] == true' "$CLAUDE_CFG/settings.json" >/dev/null 2>&1; then
-    log_ok "Worktrunk Claude Code plugin enabled"
-  else
-    log_warn "Worktrunk Claude Code plugin not enabled (activity in 'wt list'): see worktrunk.dev, then 'claude plugin install worktrunk@worktrunk'"
-  fi
-}
-
-# ----------------------------------------------------------------- files ---
-
-# place_file RENDERED TARGET: create, or show a diff and ask when different.
-# cp writes through symlinks, so a linked target stays a link.
-place_file() {
-  local rel="${2/#"$HOME"/\~}"
-  if [ ! -e "$2" ]; then
-    if [ "$DRY" -eq 1 ]; then
-      log_skip "dry-run: would create $rel"
-      return 0
-    fi
-    mkdir -p "$(dirname "$2")"
-    cp "$1" "$2"
-    log_ok "created $rel"
-    CHANGED="$CHANGED $rel"
-  elif ! cmp -s "$1" "$2"; then
-    log_info "$rel differs from the oneai template:"
-    diff -u "$2" "$1" | sed -n '3,200p' >&2 || true
-    if ask "Replace $rel with the template (yours is kept as $rel.oneai-bak)?"; then
-      run cp "$2" "$2.oneai-bak"
-      run cp "$1" "$2"
-      log_ok "updated $rel"
-      CHANGED="$CHANGED $rel"
-    else
-      log_info "kept your $rel"
-    fi
-  fi
-}
-
-# drop_file RENDERED TARGET: --uninstall for one file.
-drop_file() {
-  local rel="${2/#"$HOME"/\~}"
-  [ -e "$2" ] || return 0
-  if cmp -s "$1" "$2"; then
-    run rm "$2" && log_ok "removed $rel"
-  elif grep -q "$MARKER" "$2" 2>/dev/null; then
-    log_info "$rel was edited since oneai created it:"
-    diff -u "$1" "$2" | sed -n '3,60p' >&2 || true
-    if ask "Remove it anyway (moved to $rel.oneai-bak)?"; then run mv "$2" "$2.oneai-bak" && log_ok "moved $rel to $rel.oneai-bak"; fi
-  else
-    log_info "kept $rel (not created by oneai)"
-  fi
-}
-
-is_frontend() {
-  [ -f "$1/package.json" ] && jq -e '[(.dependencies // {}), (.devDependencies // {})] | add // {} | keys[]
-    | select(test("^(svelte|@sveltejs/kit|react|vue|nuxt|next|astro|solid-js|@angular/core|vite|preact|lit)$"))' \
-    "$1/package.json" >/dev/null 2>&1
-}
-
-# ---------------------------------------------------------- global layer ---
-
-# with_block FILE ADD: FILE with oneai's CLAUDE.md block replaced in place,
-# appended when missing (ADD=1), or removed (ADD=0). A copy of the block's text
-# without the markers (pasted by hand) gets wrapped instead of duplicated.
-# Markers match by prefix, so rewording their comment text never duplicates the block.
-# A begin marker without an end marker leaves the file unchanged (exit 3).
-# Everything else is untouched. A missing FILE counts as empty.
-BLOCK_BEGIN="<!-- oneai:begin workflow"
-BLOCK_END="<!-- oneai:end workflow"
-with_block() {
-  local blk="$SHARE/global/CLAUDE.workflow.md" file="$1"
-  [ -e "$file" ] || file=/dev/null
-  awk -v blk="$blk" -v add="$2" -v b="$BLOCK_BEGIN" -v en="$BLOCK_END" '
-    BEGIN { while ((getline l < blk) > 0) want[++nb] = l; close(blk) }
-    function put(  k) { for (k = 1; k <= nb; k++) print want[k] }
-    { f[++n] = $0 }
-    END {
-      s = 0
-      for (i = 1; i <= n; i++) if (index(f[i], b) == 1) { s = i; break }
-      if (s) {
-        for (e = s; e <= n && index(f[e], en) != 1; e++);
-        if (e > n) { for (i = 1; i <= n; i++) print f[i]; exit 3 }
-      } else if (add) {   # unmarked copy of the body?
-        for (i = 1; i + nb - 3 <= n && !s; i++) {
-          for (k = 2; k < nb && f[i + k - 2] == want[k]; k++);
-          if (k == nb) { s = i; e = i + nb - 3 }
-        }
-      }
-      for (i = 1; i <= n; i++) {
-        if (s && i == s) { if (add) put(); i = e; continue }
-        print f[i]
-      }
-      if (!s && add) { if (n > 0) print ""; put() }
-    }' "$file"
-}
-
-# oneai's PreToolUse hook entry in settings.json; $CLAUDE_CONFIG_DIR stays literal for Claude Code to expand.
-# shellcheck disable=SC2016
-HOOK_CMD='bash "$CLAUDE_CONFIG_DIR/hooks/prefer-builtin-tools.sh"'
-has_hook() { jq -e --arg c "$HOOK_CMD" 'any(.hooks.PreToolUse[]?.hooks[]?; .command == $c)' "$1" >/dev/null 2>&1; }
-
-# global_render DIR: write the desired global files to DIR; print "RENDERED<TAB>TARGET" per file.
-global_render() {
-  local out="$1" f settings="$CLAUDE_CFG/settings.json"
-  for f in "$SHARE"/global/agents/*.md; do printf '%s\t%s\n' "$f" "$CLAUDE_CFG/agents/$(basename "$f")"; done
-  for f in "$SHARE"/global/hooks/*.sh; do printf '%s\t%s\n' "$f" "$CLAUDE_CFG/hooks/$(basename "$f")"; done
-  if ! has_hook "$settings"; then
-    [ -e "$settings" ] || settings=/dev/null
-    jq -n --arg c "$HOOK_CMD" '(input? // {}) | .hooks.PreToolUse += [{matcher: "Bash", hooks: [{type: "command", command: $c, timeout: 5}]}]' \
-      "$settings" >"$out/settings.json" && printf '%s\t%s\n' "$out/settings.json" "$CLAUDE_CFG/settings.json"
-  fi
-  if with_block "$CLAUDE_CFG/CLAUDE.md" 1 >"$out/CLAUDE.md"; then
-    printf '%s\t%s\n' "$out/CLAUDE.md" "$CLAUDE_CFG/CLAUDE.md"
-  else
-    log_warn "$CLAUDE_CFG/CLAUDE.md has '$BLOCK_BEGIN' but no '$BLOCK_END' line: left unchanged, fix it by hand"
-  fi
-}
-
-# setup_global: show every pending change to $CLAUDE_CFG as a diff, apply all after one question.
-# Writes with `cat >` so symlinked files (dotfiles) stay links.
-setup_global() {
-  local tmp rendered target pending=()
+setup_project() {
+  local d="$ROOT/.claude" tmp f j="" r="" ex
   tmp="$(mktemp -d)"
-  : >"$tmp/none" # diff base for new files (some sandboxes refuse diff on /dev/null)
-  while IFS=$'\t' read -r rendered target; do
-    cmp -s "$rendered" "$target" 2>/dev/null && continue
-    pending+=("$rendered" "$target")
-    log_info "${target/#"$HOME"/\~}:"
-    diff -u "$([ -e "$target" ] && printf '%s' "$target" || printf '%s' "$tmp/none")" "$rendered" | sed -n '3,80p' >&2 || true
-  done < <(global_render "$tmp")
-  if [ "${#pending[@]}" -eq 0 ]; then
-    log_ok "global config in $CLAUDE_CFG is up to date"
-  elif ask "Apply these $((${#pending[@]} / 2)) change(s) to $CLAUDE_CFG (existing files backed up as *.oneai-bak)?"; then
-    set -- "${pending[@]}"
-    while [ $# -gt 0 ]; do
-      [ ! -e "$2" ] || cp "$2" "$2.oneai-bak"
-      mkdir -p "$(dirname "$2")"
-      cat "$1" >"$2"
-      log_ok "wrote ${2/#"$HOME"/\~}"
-      shift 2
-    done
+  for f in "$CONFIGS"/project/hooks/*.sh; do put "$f" "$d/hooks/${f##*/}"; done
+  put "$CONFIGS/project/wt.toml" "$d/wt.toml"
+  put "$CONFIGS/project/rules/oneai.md" "$d/rules/oneai.md"
+  merge_json "$CONFIGS/project/settings.json" "$d/settings.json"
+  # Seeds: created when missing, then they belong to you and Jarvis (never compared again).
+  if [ ! -e "$ROOT/CLAUDE.md" ] && [ ! -e "$d/CLAUDE.md" ]; then
+    sed "s|{{PROJECT}}|$(basename "$MAIN")|g" "$CONFIGS/project/CLAUDE.md" >"$tmp/CLAUDE.md"
+    put "$tmp/CLAUDE.md" "$d/CLAUDE.md"
+  fi
+  [ -e "$d/STATE.md" ] || put "$CONFIGS/project/STATE.md" "$d/STATE.md"
+  # justfile: agents call `just fast` and `just verify`
+  for f in justfile Justfile .justfile; do if [ -e "$ROOT/$f" ]; then j="$ROOT/$f" && break; fi; done
+  if [ -z "$j" ]; then
+    put "$CONFIGS/project/justfile" "$ROOT/justfile"
   else
-    log_info "global config left as it is"
+    for f in verify fast; do just --justfile "$j" --show "$f" >/dev/null 2>&1 || r="$r $f"; done
+    if [ -n "$r" ] && [ "$CHECK" -eq 1 ]; then
+      INCOMPLETE=1
+      log_warn "$(tilde "$j") lacks the recipes:$r"
+    elif [ -n "$r" ]; then
+      {
+        cat "$j"
+        for f in $r; do
+          printf '\n'
+          awk -v n="$f" 'BEGIN { RS = "" } $0 ~ ("(^|\n)" n ":") { print }' "$CONFIGS/project/justfile"
+        done
+      } >"$tmp/justfile"
+      put "$tmp/justfile" "$j"
+    fi
+  fi
+  # worktrees/ holds agent worktrees: never tracked, never scanned
+  ex="$(cd "$ROOT" && cd "$(git rev-parse --git-common-dir)" && pwd -P)/info/exclude"
+  if ! grep -qxF /worktrees/ "$ex" 2>/dev/null; then
+    if [ "$CHECK" -eq 1 ]; then
+      INCOMPLETE=1
+      log_warn "/worktrees/ is not in .git/info/exclude"
+    else
+      backup "$ex"
+      mkdir -p "$(dirname "$ex")"
+      printf '/worktrees/\n' >>"$ex"
+      log_ok "added /worktrees/ to .git/info/exclude"
+    fi
   fi
   rm -rf "$tmp"
+  [ "$CHECK" -eq 0 ] || return 0
+  legacy_project
+  if have wt; then wt_approve; fi
 }
 
-uninstall_global() {
-  local f tmp
-  for f in "$SHARE"/global/agents/*.md; do drop_file "$f" "$CLAUDE_CFG/agents/$(basename "$f")"; done
-  for f in "$SHARE"/global/hooks/*.sh; do drop_file "$f" "$CLAUDE_CFG/hooks/$(basename "$f")"; done
-  if has_hook "$CLAUDE_CFG/settings.json" && ask "Remove oneai's hook from ${CLAUDE_CFG/#"$HOME"/\~}/settings.json?"; then
+# shortcut: oneai 0.2 projects ran .claude/hooks/stop-check.sh; delete once every project ran --init.
+legacy_project() {
+  local s="$ROOT/.claude/settings.json" h="$ROOT/.claude/hooks/stop-check.sh" tmp
+  [ -e "$h" ] || grep -qs 'stop-check\.sh' "$s" || return 0
+  ask "Remove oneai 0.2's stop-check.sh and its Stop hook entry (stop.sh replaces it)?" || return 0
+  if grep -qs 'stop-check\.sh' "$s"; then
     tmp="$(mktemp)"
-    jq --arg c "$HOOK_CMD" '.hooks.PreToolUse |= map(.hooks |= map(select(.command != $c)) | select(.hooks != []))
-      | if .hooks.PreToolUse == [] then del(.hooks.PreToolUse) else . end
-      | if .hooks == {} then del(.hooks) else . end' "$CLAUDE_CFG/settings.json" >"$tmp"
-    cp "$CLAUDE_CFG/settings.json" "$CLAUDE_CFG/settings.json.oneai-bak"
-    cat "$tmp" >"$CLAUDE_CFG/settings.json"
-    rm -f "$tmp"
-    log_ok "removed the hook from settings.json (backup: settings.json.oneai-bak)"
-  fi
-  if grep -q "^$BLOCK_BEGIN" "$CLAUDE_CFG/CLAUDE.md" 2>/dev/null &&
-    ask "Remove oneai's workflow block from ${CLAUDE_CFG/#"$HOME"/\~}/CLAUDE.md?"; then
-    tmp="$(mktemp)"
-    if with_block "$CLAUDE_CFG/CLAUDE.md" 0 >"$tmp"; then
-      cp "$CLAUDE_CFG/CLAUDE.md" "$CLAUDE_CFG/CLAUDE.md.oneai-bak"
-      cat "$tmp" >"$CLAUDE_CFG/CLAUDE.md"
-      log_ok "removed the workflow block (backup: CLAUDE.md.oneai-bak)"
-    else
-      log_warn "CLAUDE.md has '$BLOCK_BEGIN' but no '$BLOCK_END' line: left unchanged, remove the block by hand"
-    fi
+    jq '.hooks.Stop |= map(select(any(.hooks[]?; (.command // "") | test("stop-check\\.sh")) | not))' "$s" >"$tmp"
+    backup "$s"
+    cat "$tmp" >"$s"
     rm -f "$tmp"
   fi
+  backup "$h"
+  rm -f "$h"
+  log_ok "removed stop-check.sh"
 }
 
-# --------------------------------------------------------- project files ---
-
-# each_file FN: call FN RENDERED TARGET for every project file.
-each_file() {
-  local fn="$1" rel target out tmp
-  tmp="$(mktemp -d)"
-  while IFS= read -r rel; do
-    target="$rel"
-    if [ "$rel" = STATE.template.md ]; then
-      [ "$ROOT" = "$MAIN" ] || continue
-      target=STATE.md # shipped renamed: many global gitignores skip STATE.md
-    fi
-    if [ "$rel" = .config/wt.toml ]; then
-      case "$WT_PROJECT_CONFIG" in
-        /*)
-          log_warn "WORKTRUNK_PROJECT_CONFIG_PATH is absolute ($WT_PROJECT_CONFIG), shared by every repo: oneai leaves it alone"
-          continue
-          ;;
-      esac
-      target="$WT_PROJECT_CONFIG"
-    fi
-    out="$tmp/$rel"
-    mkdir -p "$(dirname "$out")"
-    sed "s|{{PROJECT}}|$(basename "$MAIN")|g" "$SHARE/templates/$rel" >"$out"
-    case "$rel" in *.sh) chmod +x "$out" ;; esac
-    "$fn" "$out" "$ROOT/$target"
-  done < <(cd "$SHARE/templates" && find . -type f | sed 's|^\./||' | sort)
-  if is_frontend "$ROOT"; then "$fn" "$SHARE/optional/mcp.json" "$ROOT/.mcp.json"; fi
-  rm -rf "$tmp"
+wt_approve() {
+  local st
+  st="$(cd "$ROOT" && WORKTRUNK_PROJECT_CONFIG_PATH="$WT_CONFIG" wt config approvals list --format=json 2>/dev/null | jq -r '.state // empty' 2>/dev/null)" || st=""
+  [ "$st" = approval_required ] || return 0
+  log_info "worktrunk runs these project hooks only after one approval:"
+  (cd "$ROOT" && WORKTRUNK_PROJECT_CONFIG_PATH="$WT_CONFIG" wt config approvals list 2>&1 | sed 's/^/    /' >&2) || true
+  if ask "Approve them now ('wt config approvals add')?"; then
+    if (cd "$ROOT" && WORKTRUNK_PROJECT_CONFIG_PATH="$WT_CONFIG" wt config approvals add --yes >/dev/null 2>&1); then log_ok "worktrunk hooks approved"; else log_warn "approval failed"; fi
+  fi
 }
 
-# Files the project and Jarvis are meant to edit: created when missing, never offered for
-# replacement, so a daily `oneai REPO` neither asks about them nor touches lessons or state.
-SEED_FILES=" CLAUDE.md STATE.md justfile .claude/settings.json .claude/hooks/checks.sh $WT_PROJECT_CONFIG .worktreeinclude "
-place_project() {
-  case "$SEED_FILES" in *" ${2#"$ROOT"/} "*) [ -e "$2" ] && return 0 ;; esac
-  place_file "$@"
+# CLAUDE_TRUSTED_DIRS=dir:dir: projects below them skip Claude Code's "trust this folder?" dialog,
+# so agents start unattended. Worktrees share the main checkout's trust.
+trust_project() {
+  [ -n "${CLAUDE_TRUSTED_DIRS:-}" ] || return 0
+  local hit cj tmp
+  hit="$(printf '%s\n' "$CLAUDE_TRUSTED_DIRS" | tr ':' '\n' | while IFS= read -r d; do
+    d="${d/#\~/$HOME}"
+    if [ -n "$d" ] && [[ "$MAIN/" == "${d%/}"/* ]]; then echo 1; fi
+  done)"
+  [ -n "$hit" ] || return 0
+  cj="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/.claude.json}"
+  cj="${cj:-$HOME/.claude.json}"
+  if jq -e --arg p "$MAIN" '.projects[$p].hasTrustDialogAccepted == true' "$cj" >/dev/null 2>&1; then return 0; fi
+  if [ "$CHECK" -eq 1 ]; then
+    INCOMPLETE=1
+    log_warn "Claude Code does not trust $(tilde "$MAIN") yet"
+    return 0
+  fi
+  if ask "Trust $(tilde "$MAIN") in Claude Code, so agents start without the trust dialog?"; then
+    tmp="$(mktemp)"
+    if [ -e "$cj" ]; then jq --arg p "$MAIN" '.projects[$p].hasTrustDialogAccepted = true' "$cj" >"$tmp"; else jq -n --arg p "$MAIN" '.projects[$p].hasTrustDialogAccepted = true' >"$tmp"; fi
+    backup "$cj"
+    cat "$tmp" >"$cj"
+    rm -f "$tmp"
+    log_ok "trusted $(tilde "$MAIN") in $(tilde "$cj")"
+  fi
 }
 
-setup_files() {
-  [ -d "$SHARE/templates" ] || die "templates not found in $SHARE (set ONEAI_SHARE)"
-  CHANGED=""
-  each_file place_project
+cmd_init() {
+  local out
+  deps init
+  setup_global
+  [ "$GLOBAL_ONLY" -eq 0 ] || return 0
+  project_from "$TARGET"
+  [ "$ROOT" = "$MAIN" ] || die "run 'oneai --init' in the main checkout ($(tilde "$MAIN")), not in a worktree"
+  setup_project
+  trust_project
+  if [ -n "$(git -C "$ROOT" status --porcelain -- .claude justfile 2>/dev/null)" ]; then
+    log_warn "commit .claude/ and justfile: agent worktrees only get what is committed"
+  fi
+  out="$(bash "$ROOT/.claude/hooks/checks.sh" tools 2>/dev/null || true)"
+  if [ -n "$out" ]; then
+    log_info "checks for this stack are skipped until these tools are installed:"
+    printf '%s\n' "$out" | sed 's/^/    /'
+  fi
+}
 
-  local line missing="" nl=""
+# --------------------------------------------------------------- `oneai` ---
+
+branch_check() {
+  local b name
+  [ "$ROOT" = "$MAIN" ] || return 0
+  b="$(git -C "$ROOT" branch --show-current)"
+  case "$b" in feat-*) return 0 ;; esac
+  log_warn "branch '${b:-detached HEAD}' is not a feat-* branch"
+  tty_ok || return 0
+  while :; do
+    name=""
+    input_ask name "Name for a new feat-<name> branch (changes come along), or n to stay:" </dev/tty 2>/dev/tty || return 0
+    case "$name" in
+      n | N) return 0 ;;
+      "") continue ;;
+    esac
+    git -C "$ROOT" switch -c "feat-$(slugify "$name")" && log_ok "on feat-$(slugify "$name")"
+    return 0
+  done
+}
+
+# cleanup: merged worktrees (wt step prune) and clean ones without a commit for 7 days.
+cleanup() {
+  local merged stale="" line p b
+  git -C "$MAIN" worktree prune
+  have wt || return 0
+  merged="$(cd "$MAIN" && wt step prune --dry-run --format json 2>/dev/null | jq -r '.[]?.branch // empty' 2>/dev/null)" || merged=""
   while IFS= read -r line; do
-    case "$line" in "" | "#"*) continue ;; esac
-    grep -qxF "$line" "$ROOT/.gitignore" 2>/dev/null || missing="$missing$line"$'\n'
-  done <"$SHARE/gitignore.lines"
-  if [ -n "$missing" ]; then
-    log_info ".gitignore lacks:"
-    printf '%s' "$missing" | sed 's/^/    /' >&2
-    if ask "Append them to .gitignore?"; then
-      if [ "$DRY" -eq 0 ]; then
-        [ ! -s "$ROOT/.gitignore" ] || [ -z "$(tail -c1 "$ROOT/.gitignore")" ] || nl=$'\n'
-        printf '%s# oneai: personal and per-checkout files\n%s' "$nl" "$missing" >>"$ROOT/.gitignore"
-      fi
-      log_ok "updated .gitignore"
-    fi
-  fi
-
-  if [ -n "$CHANGED" ]; then
-    log_warn "commit the new project files, so side agents' worktrees (branched from the default branch) get them"
-  fi
-  # Only right after creating the project config; later changes make Worktrunk ask by itself.
-  if [[ $CHANGED == *"$WT_PROJECT_CONFIG"* ]] && have wt; then
-    log_info "Worktrunk asks once per repo before running the project hooks in $WT_PROJECT_CONFIG."
-    if ask "Approve them now ('wt config approvals add')?"; then run wt -C "$ROOT" config approvals add || log_warn "approval failed"; fi
+    case "$line" in "worktree $MAIN/worktrees/"*) p="${line#worktree }" ;; *) continue ;; esac
+    [ -z "$(git -C "$p" status --porcelain 2>/dev/null)" ] || continue
+    [ "$(git -C "$p" log -1 --format=%ct 2>/dev/null || echo 0)" -lt "$(($(date +%s) - 7 * 86400))" ] || continue
+    b="$(git -C "$p" branch --show-current)"
+    case " $merged " in *" $b "*) ;; *) stale="$stale $b" ;; esac
+  done < <(git -C "$MAIN" worktree list --porcelain)
+  merged="$(printf '%s' "$merged" | tr '\n' ' ')"
+  [ -n "$merged$stale" ] || return 0
+  [ -z "$merged" ] || log_info "merged worktrees: $merged"
+  [ -z "$stale" ] || log_info "worktrees without a commit for 7 days:$stale (their branches stay)"
+  if ask "Remove these worktrees?"; then
+    [ -z "$merged" ] || (cd "$MAIN" && wt step prune --yes) || log_warn "wt step prune failed"
+    for b in $stale; do (cd "$MAIN" && wt remove --yes "$b") || log_warn "could not remove $b"; done
   fi
 }
 
-cmd_uninstall() {
-  [ -d "$SHARE/templates" ] || die "templates not found in $SHARE (set ONEAI_SHARE)"
-  log_info "removing what oneai created in $ROOT and $CLAUDE_CFG (edited files only after asking)"
-  each_file drop_file
-  uninstall_global
-  log_info "kept: .gitignore lines, .claude/metrics.csv, STATE-archive.md, the TUIOS session and integrations"
-}
-
-# --------------------------------------------------------------- session ---
-
-session_exists() { tu ls --json 2>/dev/null | jq -e --arg n "$1" 'any(.[]?; .name == $n)' >/dev/null 2>&1; }
-
-new_win() { # NAME WORKSPACE [-- CMD...]
-  local n="$1" w="$2"
-  shift 2
-  run tu new-window "$n" --workspace "$w" -s "$SESSION" --cwd "$MAIN" --no-focus "$@" >/dev/null
-}
-split_win() { # TARGET DIRECTION RATIO NAME [-- CMD...]
-  local t="$1" dir="$2" r="$3" n="$4"
-  shift 4
-  run tu split-window "$dir" -w "$t" -s "$SESSION" --ratio "$r" --name "$n" --cwd "$MAIN" --no-focus "$@" >/dev/null
-}
-prog() { if have "$1"; then printf -- '-- %s' "$1"; fi; } # "-- PROGRAM" if installed, else a shell
-
-create_session() {
-  local first env=()
-  log_info "creating TUIOS session '$SESSION'"
-  run tu new "$SESSION" --detach --cwd "$MAIN" >/dev/null
-  first=""
-  [ "$DRY" -eq 1 ] || first="$(tu list-windows -s "$SESSION" --json | jq -r '.windows[0].window_id // empty')"
-  [ -z "${ONEAI_TUIOS_SERVER:-}" ] || env=(env "ONEAI_TUIOS_SERVER=$ONEAI_TUIOS_SERVER")
-
-  # 1 Coding: lazygit (top-left) / shell (bottom-left) | nvim (right 70%)
-  # shellcheck disable=SC2046 # prog prints "-- PROGRAM" or nothing, split on purpose
-  new_win lazygit 1 $(prog lazygit)
-  [ -z "$first" ] || run tu close-window "$first" -s "$SESSION" >/dev/null
-  # shellcheck disable=SC2046
-  split_win lazygit right 70 nvim $(prog nvim)
-  split_win lazygit down 50 shell
-  run tu set-workspace-name 1 Coding -s "$SESSION" >/dev/null
-
-  # 2 Jarvis: Claude Code (70%) | STATE.md live (top) / wt list live (bottom)
-  run tu start-agent claude -s "$SESSION" --workspace 2 --cwd "$MAIN" --name jarvis --no-wait >/dev/null ||
-    log_warn "could not start Claude Code on workspace 2"
-  split_win jarvis right 30 state -- "${env[@]}" "$SELF" _watch state "$MAIN"
-  split_win state down 50 worktrees -- "${env[@]}" "$SELF" _watch wt "$MAIN"
-  run tu set-workspace-name 2 Jarvis -s "$SESSION" >/dev/null
-
-  # 3 Logstream: two shells, 50/50
-  new_win logs-left 3
-  split_win logs-left right 50 logs-right
-  run tu set-workspace-name 3 Logstream -s "$SESSION" >/dev/null
-
-  # 4 Side agents: 'oneai side' opens its panes here
-  run tu set-workspace-name 4 "Side agents" -s "$SESSION" >/dev/null || true
-
-  run tu select-workspace 2 -s "$SESSION" >/dev/null
-  log_ok "session '$SESSION' ready"
-}
-
+# The panes of the TUIOS session. Shell panes get the worktrunk env, so `wt` there finds the hooks.
 open_session() {
-  if session_exists "$SESSION"; then log_ok "session '$SESSION' exists"; else create_session; fi
-  [ "$ATTACH" -eq 1 ] && [ "$DRY" -eq 0 ] || return 0
-  if [ -n "${TUIOS_SESSION:-}" ]; then tu switch-session "$SESSION"; else exec tuios attach "$SESSION"; fi
+  local names="" first="" shell="${SHELL:-bash}"
+  local env=(env "WORKTRUNK_PROJECT_CONFIG_PATH=$WT_CONFIG" "WORKTRUNK_WORKTREE_PATH=$WT_PATH")
+  if tuios ls --json 2>/dev/null | jq -e --arg n "$SESSION" 'any(.[]?; .name == $n)' >/dev/null 2>&1; then
+    names=" $(tuios list-windows -s "$SESSION" --json 2>/dev/null | jq -r '[.windows[]?.name // empty] | join(" ")') "
+  else
+    log_info "creating TUIOS session '$SESSION'"
+    tuios new "$SESSION" --detach --cwd "$MAIN" >/dev/null
+    first="$(tuios list-windows -s "$SESSION" --json 2>/dev/null | jq -r '.windows[0].window_id // empty')"
+  fi
+  has() { case "$names" in *" $1 "*) return 0 ;; esac && return 1; }
+  win() { # NAME WORKSPACE CMD...: a new window unless one with NAME exists
+    has "$1" || tuios new-window "$1" --workspace "$2" -s "$SESSION" --cwd "$MAIN" --no-focus -- "${@:3}" >/dev/null
+  }
+  split() { # NAME TARGET DIRECTION RATIO CMD...
+    has "$1" || tuios split-window "$3" -w "$2" -s "$SESSION" --ratio "$4" --name "$1" --cwd "$MAIN" --no-focus -- "${@:5}" >/dev/null
+  }
+  prog() { if have "$1"; then echo "$1"; else echo "$shell"; fi; }
+
+  # 1 Coding: lazygit / shell | nvim (70%)
+  win lazygit 1 "${env[@]}" "$(prog lazygit)"
+  [ -z "$first" ] || tuios close-window "$first" -s "$SESSION" >/dev/null 2>&1 || true
+  split nvim lazygit right 70 "${env[@]}" "$(prog nvim)"
+  split shell lazygit down 50 "${env[@]}" "$shell"
+  # 2 Jarvis: Claude Code (left, 70%) | STATE.md / wt list
+  has jarvis || tuios start-agent claude -s "$SESSION" --workspace 2 --cwd "$MAIN" --name jarvis --no-wait >/dev/null ||
+    log_warn "could not start Claude Code on workspace 2"
+  split state jarvis right 30 "$SELF" _watch state "$MAIN"
+  split worktrees state down 50 "${env[@]}" "$SELF" _watch wt "$MAIN"
+  # 3 Logstream: two shells; 4 Agents: worktree agents (tuios delegate) open here
+  win logs-left 3 "${env[@]}" "$shell"
+  split logs-right logs-left right 50 "${env[@]}" "$shell"
+  tuios set-workspace-name 1 Coding -s "$SESSION" >/dev/null
+  tuios set-workspace-name 2 Jarvis -s "$SESSION" >/dev/null
+  tuios set-workspace-name 3 Logstream -s "$SESSION" >/dev/null
+  tuios set-workspace-name 4 Agents -s "$SESSION" >/dev/null
+  tuios select-workspace 2 -s "$SESSION" >/dev/null 2>&1 || true
+  log_ok "session '$SESSION' ready"
+  [ "$ATTACH" -eq 1 ] || return 0
+  if [ -n "${TUIOS_SESSION:-}" ]; then tuios switch-session "$SESSION"; else exec tuios attach "$SESSION"; fi
 }
 
 # _watch state|wt DIR: token-free live panes on the Jarvis workspace.
@@ -516,7 +477,7 @@ cmd_watch() {
   local what="$1" dir="$2" last="" now
   while :; do
     if [ "$what" = state ]; then
-      now="$(cat "$dir/STATE.md" 2>/dev/null || echo "no STATE.md yet")"
+      now="$(cat "$dir/.claude/STATE.md" 2>/dev/null || echo "no .claude/STATE.md yet")"
       if [ "$now" != "$last" ]; then
         clear
         if have glow; then printf '%s\n' "$now" | glow -; else printf '%s\n' "$now"; fi
@@ -524,230 +485,62 @@ cmd_watch() {
       fi
       sleep 2
     else
-      now="$(wt -C "$dir" list 2>&1)"
+      now="$(cd "$dir" && wt list 2>&1)"
       clear
-      printf '%s\n\nProgress of a side agent: tuios agent-log -w side-<slug> --recap\n' "$now"
+      printf '%s\n' "$now"
       sleep 5
     fi
   done
 }
 
-# ------------------------------------------------------------------ side ---
-
-side_panes() { tu list-windows -s "$SESSION" --json 2>/dev/null | jq '[.windows[]? | select((.name // "") | startswith("side-"))] | length'; }
-
-cmd_side() {
-  local model="" branch="" prompt="" slug max active
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --model)
-        model="$2"
-        shift 2
-        ;;
-      -h | --help)
-        usage
-        return 0
-        ;;
-      -*) die "unknown option: $1" ;;
-      *)
-        if [ -z "$branch" ]; then branch="$1"; elif [ -z "$prompt" ]; then prompt="$1"; else die "too many arguments"; fi
-        shift
-        ;;
-    esac
-  done
-  [ -n "$branch" ] && [ -n "$prompt" ] || die "usage: oneai side [--model M] BRANCH PROMPT"
-  project_from .
-  max="${ONEAI_SIDE_MAX:-1}"
-  active="$(side_panes || echo 0)"
-  [ "${active:-0}" -lt "$max" ] || die "$active side agent pane(s) open, limit $max (ONEAI_SIDE_MAX). Close a finished one: tuios close-window side-<slug>"
-  slug="side-$(slugify "$branch")"
-  local launch=(wt switch --create "$branch" -x claude --)
-  [ -z "$model" ] || launch+=(--model "$model")
-  launch+=(-n "$slug" "$prompt")
-  new_win "$slug" 4 -- "${launch[@]}"
-  log_ok "side agent '$slug' started on workspace 4 (branch $branch)"
-  log_info "track: wt list   |   tuios agent-log -w $slug --recap"
+cmd_run() {
+  project_from "$TARGET"
+  CHECK=1
+  setup_global
+  setup_project
+  trust_project
+  CHECK=0
+  [ "$INCOMPLETE" -eq 0 ] || die "oneai is not (fully) set up here: run 'oneai --init'"
+  deps run
+  branch_check
+  cleanup
+  open_session
 }
 
-# --------------------------------------------------------------- metrics ---
+usage() {
+  cat <<EOF
+oneai $ONEAI_VERSION: Jarvis + parallel agents for Claude Code, TUIOS and worktrunk.
 
-METRICS_HEADER='task,date,who,model,effort,minutes,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd,interventions,rework_rounds,verify_first_try,sessions,notes'
+Usage:
+  oneai --init [DIR]   Set up the project (DIR, default .) and the global config.
+                       Missing files are created; changed ones are shown as a diff and
+                       replaced only after [y/n] (backup in \$ONEAI_STATE_DIR/backups).
+  oneai [--run] [DIR]  Check the setup, check the branch, offer to remove merged or stale
+                       worktrees, open the project's TUIOS session (Jarvis: workspace 2).
 
-# Claude Code keeps transcripts in projects/<path with every non-alphanumeric as '-'>.
-transcripts_of() { # DIR: main transcripts of a checkout path, newest first
-  local p d
-  for p in "$1" "$(cd "$1" 2>/dev/null && pwd -P)"; do
-    d="$CLAUDE_CFG/projects/$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')"
-    if [ -d "$d" ]; then ls -t "$d"/*.jsonl 2>/dev/null || true; fi
-  done | awk '!seen[$0]++'
-}
+Options: --global (with --init: global config only), --yes (answer yes), --no-attach,
+         -h/--help, -V/--version
 
-jqfiles() { # LIST FILTER...: jq -s over newline-separated files
-  local l="$1"
-  shift
-  printf '%s\n' "$l" | tr '\n' '\0' | xargs -0 jq -s "$@"
-}
-
-# metrics_row FILES TASK WHO EFFORT END COST INTERV REWORK VERIFY NOTES -> CSV row
-metrics_row() {
-  local files="$1" subs all tokens main start minutes interv ids
-  subs="$(printf '%s\n' "$files" | while IFS= read -r f; do
-    if [ -d "${f%.jsonl}/subagents" ]; then find "${f%.jsonl}/subagents" -name '*.jsonl'; fi
-  done)"
-  all="$files${subs:+$'\n'$subs}"
-  tokens="$(jqfiles "$all" -r '
-    [.[] | select(.type == "assistant" and .message.usage != null and .message.model != "<synthetic>")]
-    | unique_by(.message.id // .uuid)
-    | [map(.message.usage.input_tokens // 0), map(.message.usage.output_tokens // 0),
-       map(.message.usage.cache_read_input_tokens // 0), map(.message.usage.cache_creation_input_tokens // 0)]
-    | map(add // 0 | tostring) | join(",")')"
-  # shellcheck disable=SC2016 # jq program, not shell
-  main="$(jqfiles "$files" '
-    def ts: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
-    ([.[] | select(.type == "user" and .origin.kind == "human" and (.isSidechain | not))] | unique_by(.uuid)) as $h
-    | {start: ($h | map(.timestamp | ts) | min), humans: ($h | length),
-       model: ([.[] | select(.type == "assistant" and (.isSidechain | not)) | .message.model
-                | select(. != null and . != "<synthetic>")] | group_by(.) | sort_by(-length) | map(.[0]) | join("+"))}')"
-  start="$(printf '%s' "$main" | jq -r '.start // empty')"
-  [ -n "$start" ] || {
-    log_warn "no human prompt in the transcript(s)"
-    return 1
-  }
-  minutes="$(jq -n --argjson s "$start" --argjson e "$5" '(($e - $s) / 60 * 10 | round) / 10')"
-  interv="$7"
-  [ -n "$interv" ] || interv="$(printf '%s' "$main" | jq '[.humans - 1, 0] | max')"
-  ids="$(printf '%s\n' "$files" | while IFS= read -r f; do basename "$f" .jsonl; done | paste -sd ';' -)"
-  clean() { printf '%s' "$1" | tr ',"\n' ";' "; }
-  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$(clean "$2")" "$(date +%F)" "$3" \
-    "$(printf '%s' "$main" | jq -r .model)" "$4" "$minutes" "$tokens" "$6" "$interv" "$8" "$9" "$ids" "$(clean "${10}")"
-}
-
-metrics_help() {
-  cat <<'EOF'
-oneai metrics log [options] TASK   Append one row to <main checkout>/.claude/metrics.csv
-  --who jarvis|side|plain  who did the task (default: jarvis; plain = baseline session)
-  --effort LEVEL           effort used (low|medium|high|xhigh|max)
-  --dir PATH               checkout whose transcripts to read (side agent: its worktree,
-                           before 'wt merge' removes it; default: this checkout)
-  -s, --session ID|FILE    transcript(s) to read, repeatable (default: newest in --dir)
-  --merged REF|now         end time (default: HEAD's commit time)
-  --cost USD  --rework N  --verify y|n  --interventions N  --notes TEXT
-  Tokens, model, minutes and (unless given) interventions come from the transcript.
-oneai metrics summary              Averages per 'who'
-oneai metrics sessions [--dir P]   Recent sessions of a checkout
+Environment:
+  CLAUDE_CONFIG_DIR    global Claude Code config (default ~/.claude)
+  ONEAI_STATE_DIR      backups (default \${XDG_STATE_HOME:-~/.local/state}/oneai)
+  CLAUDE_TRUSTED_DIRS  dir:dir — projects below them skip Claude Code's trust dialog
 EOF
 }
 
-cmd_metrics() {
-  local sub="${1:-}" who=jarvis effort="" dir="" merged=HEAD cost="" rework="" verify="" interv="" notes=""
-  local sessions="" task="" csv files end row
-  shift || true
-  while [ $# -gt 0 ]; do
-    case "$1" in -h | --help) ;; -*) [ $# -ge 2 ] || die "$1 needs a value" ;; esac
-    case "$1" in
-      -s | --session) sessions="${sessions:+$sessions$'\n'}$2" ;;
-      --who) who="$2" ;;
-      --effort) effort="$2" ;;
-      --dir) dir="$2" ;;
-      --merged) merged="$2" ;;
-      --cost) cost="$2" ;;
-      --rework) rework="$2" ;;
-      --verify) verify="$2" ;;
-      --interventions) interv="$2" ;;
-      --notes) notes="$2" ;;
-      -h | --help)
-        metrics_help
-        return 0
-        ;;
-      -*) die "unknown option: $1" ;;
-      *)
-        task="$1"
-        shift
-        continue
-        ;;
-    esac
-    shift 2
-  done
-  project_from "${dir:-.}"
-  csv="$MAIN/.claude/metrics.csv"
-  case "$sub" in
-    log)
-      [ -n "$task" ] || die "usage: oneai metrics log [options] TASK"
-      case "$who" in jarvis | side | plain) ;; *) die "--who must be jarvis, side or plain" ;; esac
-      case "$verify" in y | n | "") ;; *) die "--verify must be y or n" ;; esac
-      if [ -z "$sessions" ]; then
-        files="$(transcripts_of "$ROOT" | head -n 1)"
-      else
-        files="$(printf '%s\n' "$sessions" | while IFS= read -r s; do
-          if [ -f "$s" ]; then printf '%s\n' "$s"; else find "$CLAUDE_CFG/projects" -maxdepth 2 -name "$s.jsonl" | head -n 1; fi
-        done)"
-      fi
-      [ -n "$files" ] || die "no transcript found; pass --session ID or --dir"
-      if [ "$merged" = now ]; then end="$(date +%s)"; else end="$(git -C "$ROOT" log -1 --format=%ct "$merged")"; fi
-      row="$(metrics_row "$files" "$task" "$who" "$effort" "$end" "$cost" "$interv" "$rework" "$verify" "$notes")"
-      if [ "$DRY" -eq 1 ]; then
-        log_skip "dry-run: $row"
-        return 0
-      fi
-      mkdir -p "$(dirname "$csv")"
-      [ -s "$csv" ] || printf '%s\n' "$METRICS_HEADER" >"$csv"
-      printf '%s\n' "$row" >>"$csv"
-      printf '%s\n' "$row"
-      ;;
-    summary)
-      [ -s "$csv" ] || die "no data in $csv"
-      jq -Rrs '
-        split("\n") | map(select(length > 0)) | .[1:] | map(split(",")) | group_by(.[2])[]
-        | {who: .[0][2], n: length,
-           min: (map(.[5] | tonumber? // empty) | add / length),
-           tok: (map((.[6] | tonumber? // 0) + (.[7] | tonumber? // 0) + (.[9] | tonumber? // 0)) | add / length),
-           cost: (map(.[10] | tonumber? // empty) | if length > 0 then add / length else null end),
-           intv: (map(.[11] | tonumber? // empty) | add / length),
-           rew: (map(.[12] | tonumber? // empty) | if length > 0 then add / length else null end),
-           vfy: (map(select(.[13] == "y")) | length)}
-        | "\(.who): \(.n) tasks | \(.min * 10 | round / 10) min | \(.tok | round) tokens (in+out+cache-write) | cost \(.cost // "-") | interventions \(.intv * 10 | round / 10) | rework \(.rew // "-") | verify first try \(.vfy)/\(.n)"' "$csv"
-      ;;
-    sessions)
-      transcripts_of "$ROOT" | head -n 10 | while IFS= read -r f; do
-        jq -rs --arg f "$(basename "$f" .jsonl)" '[.[] | select(.type == "user" and .origin.kind == "human")] as $h
-          | "\($f)  \($h[0].timestamp // "-")  \(($h[0].message.content // "" | tostring | gsub("\\s+"; " "))[0:60])"' "$f"
-      done
-      ;;
-    *) metrics_help ;;
-  esac
-}
-
-# ------------------------------------------------------------------ main ---
-
 main() {
-  local cmd=setup repo=.
-  case "${1:-}" in
-    side)
-      shift
-      cmd_side "$@"
-      return
-      ;;
-    metrics)
-      shift
-      cmd_metrics "$@"
-      return
-      ;;
-    _watch)
-      shift
-      cmd_watch "$@"
-      return
-      ;;
-    global)
-      shift
-      cmd=global
-      ;;
-  esac
+  local cmd=run
   while [ $# -gt 0 ]; do
     case "$1" in
-      --dry-run) DRY=1 ;;
+      --init) cmd=init ;;
+      --run) cmd=run ;;
+      --global) GLOBAL_ONLY=1 ;;
       --yes) YES=1 ;;
       --no-attach) ATTACH=0 ;;
-      --uninstall) cmd=uninstall ;;
+      _watch)
+        cmd_watch "$2" "$3"
+        return
+        ;;
       -h | --help)
         usage
         return 0
@@ -757,24 +550,11 @@ main() {
         return 0
         ;;
       -*) die "unknown option: $1 (see oneai --help)" ;;
-      *) repo="$1" ;;
+      *) TARGET="$1" ;;
     esac
     shift
   done
-  if [ "$cmd" = global ]; then
-    setup_global
-    return
-  fi
-  project_from "$repo"
-  if [ "$cmd" = uninstall ]; then
-    cmd_uninstall
-    return
-  fi
-  [ "$ROOT" = "$MAIN" ] || log_warn "$ROOT is a worktree; STATE.md and the session belong to $MAIN"
-  cmd_deps
-  setup_global
-  setup_files
-  open_session
+  if [ "$cmd" = init ]; then cmd_init; else cmd_run; fi
 }
 
 main "$@"

@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "bash \"@CFG@/hooks/prefer-builtin-tools.sh\"", "timeout": 5 }]
+      }
+    ]
+  }
+}

@@ -1,0 +1,6 @@
+# oneai: personal and per-checkout files
+.claude/settings.local.json
+.claude/metrics.csv
+/STATE.md
+/STATE-archive.md
+/.worktrees/

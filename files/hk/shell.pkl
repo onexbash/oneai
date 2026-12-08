@@ -1,0 +1,5 @@
+  // Shell (shfmt and ShellCheck also find extensionless scripts by their shebang)
+  ["shfmt"] = Builtins.shfmt
+  ["shellcheck"] = Builtins.shellcheck
+  ["check_executables_have_shebangs"] = Builtins.check_executables_have_shebangs
+  ["check_shebang_scripts_are_executable"] = Builtins.check_shebang_scripts_are_executable

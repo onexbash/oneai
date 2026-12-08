@@ -1,0 +1,7 @@
+// oneai-managed: written once by `oneai --init` for the stacks it detected, then yours to edit.
+// Profiles: none = after every Claude edit (hk fix --safe), "stop" = end of each Claude turn,
+// "slow" = full verify (hk check --all -p stop -p slow). Every custom step needs an effect.
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+steps {

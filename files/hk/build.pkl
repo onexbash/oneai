@@ -1,0 +1,5 @@
+  ["build"] {
+    glob = List("**/*.ts", "**/*.tsx", "**/*.js", "**/*.svelte", "package.json")
+    profiles = List("slow")
+    check = new CommandSpec { command = "pnpm build"; effect = "write" }
+  }

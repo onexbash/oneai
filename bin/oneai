@@ -3,7 +3,7 @@
 # open its TUIOS session. See `oneai --help`.
 set -euo pipefail
 
-ONEAI_VERSION="0.3.0"
+ONEAI_VERSION="0.4.0"
 
 # ---------------------------------------------------------------- basics ---
 
@@ -29,6 +29,7 @@ source "$BASE/scripts/util.sh"
 : "${WORKTRUNK_PROJECT_CONFIG_PATH:=.config/wt.toml}"
 : "${ONEAI_TUIOS_SERVER:=}" # separate tuios daemon, for tests
 : "${TUIOS_SESSION:=}"      # set by tuios inside one of its panes
+: "${ONEAI_YES:=}"          # 1/0: answer every question yes/no without a terminal, for tests
 
 MARKER="oneai-managed"
 GITIGNORE_LINES=(.claude/settings.local.json /.oneai/ /.worktrees/)
@@ -36,6 +37,7 @@ GITIGNORE_LINES=(.claude/settings.local.json /.oneai/ /.worktrees/)
 # ask QUESTION: y/n on the terminal. No terminal answers no.
 ask() {
   local answer=""
+  case "$ONEAI_YES" in 1) return 0 ;; 0) return 1 ;; esac
   { : </dev/tty; } 2>/dev/null || return 1
   # Prompt and answer on the terminal, even when stdin is a pipe (curl | bash) or stderr is redirected.
   input_yn answer "$1" </dev/tty 2>/dev/tty || return 1
@@ -71,7 +73,13 @@ Usage:
   files/state/*             to <main checkout>/.oneai/ (git-ignored)
   *.template files are created once ({{PROJECT}} filled in), then yours to edit;
   other files are kept equal to oneai's copy (diff + question)
+  .claude/settings.json     oneai's hk hooks added; your keys and hooks kept
+  hk.pkl                    created once from files/hk/ for the detected stacks
+  then asks to run: mise use <tools>, hk install
   missing .gitignore lines: ${GITIGNORE_LINES[*]}
+
+Checks run through hk, not Claude: hk fix after each edit, the "stop" profile at the
+end of each turn, pre-commit/commit-msg on commit; full verify: hk check --all -p stop -p slow
 
 TUIOS session (named after the repo directory):
   1 Coding      lazygit / shell | nvim (70%)
@@ -84,10 +92,18 @@ EOF
 
 # ------------------------------------------------------------------ deps ---
 
+hk_ok() { have hk && [ "$(printf '%s\n' "$(hk --version 2>/dev/null | awk '{print $2}')" "$HK_MIN" | sort -V | head -n1)" = "$HK_MIN" ]; }
+HK_MIN="2.15.0" # hk:/ imports and `hk agent stop-hook`
+
 cmd_deps() {
   local t req="" opt=""
+  if ! hk_ok; then
+    log_warn "hk >= $HK_MIN is missing: it runs the checks (hk.jdx.dev)"
+    if have mise && ask "Run 'mise use -g hk@latest' now?"; then mise use -g hk@latest || log_warn "mise use failed"; fi
+  fi
+  hk_ok || req=" hk>=$HK_MIN"
   for t in git claude tuios wt jq; do have "$t" || req="$req $t"; done
-  for t in lazygit nvim glow shellcheck shfmt; do have "$t" || opt="$opt $t"; done
+  for t in mise lazygit nvim glow; do have "$t" || opt="$opt $t"; done
   [ -z "$opt" ] || log_warn "missing (recommended):$opt  ->  brew install$opt"
   [ -z "$req" ] || die "missing (required):$req"
   log_ok "required tools found"
@@ -190,21 +206,52 @@ with_block() {
     }' "$file"
 }
 
-# oneai's PreToolUse hook entry in settings.json; $CLAUDE_CONFIG_DIR stays literal for Claude Code to expand.
-# shellcheck disable=SC2016
-HOOK_CMD='bash "$CLAUDE_CONFIG_DIR/hooks/prefer-builtin-tools.sh"'
-has_hook() { jq -e --arg c "$HOOK_CMD" 'any(.hooks.PreToolUse[]?.hooks[]?; .command == $c)' "$1" >/dev/null 2>&1; }
+# Hook entries in settings.json come from a fragment (files/global/settings.json,
+# files/project/settings.json) and are matched by their command string.
+# hooks_merge FRAGMENT FILE: FILE (missing = the fragment) plus each fragment hook group whose
+# command it lacks; all other keys and hooks are kept.
+hooks_merge() {
+  [ -e "$2" ] || {
+    jq . "$1"
+    return
+  }
+  jq --slurpfile f "$1" 'reduce ($f[0].hooks | to_entries[]) as $e (.;
+    reduce $e.value[] as $g (.;
+      if any(.hooks[$e.key][]?.hooks[]?; .command == $g.hooks[0].command) then . else .hooks[$e.key] += [$g] end))' "$2"
+}
+# jq: drop_hooks(COND) removes hooks matching COND, then empty groups, events and .hooks.
+JQ_DROP='def drop_hooks(c): if .hooks == null then . else
+  .hooks |= (map_values(map(.hooks |= map(select(c | not)) | select(.hooks != []))) | with_entries(select(.value != [])))
+  | if .hooks == {} then del(.hooks) else . end end;'
+# hooks_strip FRAGMENT FILE: FILE without the fragment's hooks.
+hooks_strip() {
+  jq --slurpfile f "$1" "$JQ_DROP"' [$f[0].hooks[][].hooks[].command] as $ours | drop_hooks(.command | IN($ours[]))' "$2"
+}
+same_json() { jq -n -e --slurpfile a "$1" --slurpfile b "$2" '$a == $b' >/dev/null 2>&1; }
+
+# quiet_skills DIR OUT: a skill named verify or simplify makes Claude run it before every commit
+# (Claude Code >= 2.1.286). Print "RENDERED<TAB>TARGET" for each one in DIR/skills that lacks
+# `disable-model-invocation: true`; it stays callable as /verify, /simplify.
+quiet_skills() {
+  local n f
+  for n in verify simplify; do
+    f="$1/skills/$n/SKILL.md"
+    if [ ! -f "$f" ] || grep -q '^disable-model-invocation:' "$f"; then continue; fi
+    mkdir -p "$2/skills/$n"
+    awk 'NR == 1 && $0 == "---" { print; print "disable-model-invocation: true"; next }
+      NR == 1 { print "---"; print "disable-model-invocation: true"; print "---" } { print }' "$f" >"$2/skills/$n/SKILL.md"
+    printf '%s\t%s\n' "$2/skills/$n/SKILL.md" "$f"
+  done
+}
 
 # global_render DIR: write the desired global files to DIR; print "RENDERED<TAB>TARGET" per file.
 global_render() {
   local out="$1" f settings="$CLAUDE_CONFIG_DIR/settings.json"
   for f in "$FILES"/global/agents/*.md; do printf '%s\t%s\n' "$f" "$CLAUDE_CONFIG_DIR/agents/$(basename "$f")"; done
   for f in "$FILES"/global/hooks/*.sh; do printf '%s\t%s\n' "$f" "$CLAUDE_CONFIG_DIR/hooks/$(basename "$f")"; done
-  if ! has_hook "$settings"; then
-    [ -e "$settings" ] || settings=/dev/null
-    jq -n --arg c "$HOOK_CMD" '(input? // {}) | .hooks.PreToolUse += [{matcher: "Bash", hooks: [{type: "command", command: $c, timeout: 5}]}]' \
-      "$settings" >"$out/settings.json" && printf '%s\t%s\n' "$out/settings.json" "$CLAUDE_CONFIG_DIR/settings.json"
-  fi
+  hooks_merge "$FILES/global/settings.json" "$settings" >"$out/settings.json"
+  same_json "$out/settings.json" "$settings" || printf '%s\t%s\n' "$out/settings.json" "$settings"
+  quiet_skills "$CLAUDE_CONFIG_DIR" "$out"
   if with_block "$CLAUDE_CONFIG_DIR/CLAUDE.md" 1 >"$out/CLAUDE.md"; then
     printf '%s\t%s\n' "$out/CLAUDE.md" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
   else
@@ -246,16 +293,15 @@ uninstall_global() {
   local f tmp
   for f in "$FILES"/global/agents/*.md; do drop_file "$f" "$CLAUDE_CONFIG_DIR/agents/$(basename "$f")"; done
   for f in "$FILES"/global/hooks/*.sh; do drop_file "$f" "$CLAUDE_CONFIG_DIR/hooks/$(basename "$f")"; done
-  if has_hook "$CLAUDE_CONFIG_DIR/settings.json" && ask "Remove oneai's hook from ${CLAUDE_CONFIG_DIR/#"$HOME"/\~}/settings.json?"; then
-    tmp="$(mktemp)"
-    jq --arg c "$HOOK_CMD" '.hooks.PreToolUse |= map(.hooks |= map(select(.command != $c)) | select(.hooks != []))
-      | if .hooks.PreToolUse == [] then del(.hooks.PreToolUse) else . end
-      | if .hooks == {} then del(.hooks) else . end' "$CLAUDE_CONFIG_DIR/settings.json" >"$tmp"
+  tmp="$(mktemp)"
+  if [ -e "$CLAUDE_CONFIG_DIR/settings.json" ] && hooks_strip "$FILES/global/settings.json" "$CLAUDE_CONFIG_DIR/settings.json" >"$tmp" &&
+    ! same_json "$tmp" "$CLAUDE_CONFIG_DIR/settings.json" &&
+    ask "Remove oneai's hooks from ${CLAUDE_CONFIG_DIR/#"$HOME"/\~}/settings.json?"; then
     cp "$CLAUDE_CONFIG_DIR/settings.json" "$CLAUDE_CONFIG_DIR/settings.json.oneai-bak"
     cat "$tmp" >"$CLAUDE_CONFIG_DIR/settings.json"
-    rm -f "$tmp"
-    log_ok "removed the hook from settings.json (backup: settings.json.oneai-bak)"
+    log_ok "removed the hooks from settings.json (backup: settings.json.oneai-bak)"
   fi
+  rm -f "$tmp"
   if grep -q "^$BLOCK_BEGIN" "$CLAUDE_CONFIG_DIR/CLAUDE.md" 2>/dev/null &&
     ask "Remove oneai's workflow block from ${CLAUDE_CONFIG_DIR/#"$HOME"/\~}/CLAUDE.md?"; then
     tmp="$(mktemp)"
@@ -285,6 +331,7 @@ each_file() {
         [ "$ROOT" = "$MAIN" ] || continue
         target=".oneai/${rel#state/}"
         ;;
+      project/settings.json) continue ;; # merged, not copied: init_settings
       *) target="${rel#project/}" ;;
     esac
     seed=0
@@ -323,10 +370,244 @@ place_project() {
   place_file "$1" "$2"
 }
 
+# ------------------------------------------------------------ hk checks ---
+
+# detect_stacks: the files/hk/<name>.pkl fragments for ROOT, one per line, in hk.pkl order.
+detect_stacks() {
+  local files pkg="$ROOT/package.json" s d
+  files="$(git -C "$ROOT" ls-files -co --exclude-standard)"
+  _has() { grep -qE "$1" <<<"$files"; }
+  _dep() { jq -e --arg d "$1" '((.dependencies // {}) + (.devDependencies // {}))[$d] != null' "$pkg" >/dev/null 2>&1; }
+  # _shebang SHELLS: an extensionless file whose shebang runs one of SHELLS (regex)
+  _shebang() {
+    grep -E '(^|/)[^/.]+$' <<<"$files" | {
+      while IFS= read -r f; do
+        [ -f "$ROOT/$f" ] && IFS= read -r l <"$ROOT/$f" && [[ $l =~ ^\#!.*[/[:space:]]($1)([[:space:]]|$) ]] && exit 0
+      done
+      exit 1
+    }
+  }
+  echo base
+  if _has '\.(sh|bash)$' || _shebang 'bash|dash|ksh|sh'; then echo shell; fi
+  if _has '\.zsh$|(^|/)\.zshrc$' || _shebang zsh; then echo zsh; fi
+  if _has '\.ps[dm]?1$'; then echo powershell; fi
+  if _has '\.toml$'; then echo toml; fi
+  if _has '\.ya?ml$'; then echo yaml; fi
+  if _has '(^|/)(Containerfile|Dockerfile)[^/]*$'; then echo container; fi
+  if _has '(^|/)(pnpm-lock\.yaml|go\.sum|uv\.lock|Cargo\.lock)$'; then echo osv; fi
+  if is_frontend "$ROOT"; then
+    echo web
+    for s in svelte:svelte next:next vitest:vitest playwright:@playwright/test knip:knip; do
+      d="${s#*:}"
+      if _dep "$d"; then echo "${s%%:*}"; fi
+    done
+    if jq -e '.scripts.build' "$pkg" >/dev/null 2>&1; then echo build; fi
+  fi
+  if _has '(^|/)go\.mod$'; then echo go; fi
+  if _has '(^|/)(pyproject\.toml|uv\.lock)$'; then echo python; fi
+  if _has '(^|/)Cargo\.toml$'; then echo rust; fi
+  if _has '\.tf$'; then echo tofu; fi
+  if _has '^(playbooks|roles|inventory)/|(^|/)ansible\.cfg$'; then echo ansible; fi
+  if _has '(^|/)molecule/'; then echo molecule; fi
+}
+
+# stack_tools STACK: what `mise use` installs for it; node:NAME = a pnpm devDependency's bin.
+stack_tools() {
+  case "$1" in
+    base) echo hk jq gitleaks typos ;;
+    shell) echo shellcheck shfmt ;;
+    powershell) echo powershell ;;
+    toml) echo taplo ;;
+    yaml) echo yamllint ;;
+    container) echo hadolint ;;
+    osv) echo osv-scanner ;;
+    web) echo node:prettier node:eslint ;;
+    svelte) echo node:svelte-check ;;
+    next) echo node:tsc ;;
+    vitest) echo node:vitest ;;
+    playwright) echo node:playwright ;;
+    knip) echo node:knip ;;
+    go) echo go golangci-lint go:golang.org/x/tools/cmd/goimports go:golang.org/x/vuln/cmd/govulncheck ;;
+    python) echo uv ruff ty ;;
+    rust) echo rust cargo:cargo-deny ;;
+    tofu) echo opentofu tflint terraform-docs ;;
+    ansible) echo pipx:ansible-lint ;;
+    molecule) echo pipx:molecule ;;
+  esac
+}
+
+hk_render() { # STACK...: hk.pkl from files/hk/
+  local s
+  cat "$FILES/hk/head.pkl"
+  for s; do
+    printf '\n'
+    cat "$FILES/hk/$s.pkl"
+  done
+  cat "$FILES/hk/tail.pkl"
+}
+
+# init_hk STACK...: hk.pkl for the detected stacks, created once (then yours to edit).
+init_hk() {
+  local c tmp
+  for c in hk.local.pkl .config/hk.local.pkl hk.pkl .config/hk.pkl; do
+    if [ -e "$ROOT/$c" ]; then
+      log_info "kept your $c; detected stacks: $* (steps per stack: $FILES/hk/)"
+      return 0
+    fi
+  done
+  tmp="$(mktemp)"
+  hk_render "$@" >"$tmp"
+  place_file "$tmp" "$ROOT/hk.pkl"
+  rm -f "$tmp"
+  if hk_ok && ! hk --cd "$ROOT" validate >/dev/null 2>&1; then log_warn "hk validate fails on the new hk.pkl"; fi
+}
+
+# init_tools STACK...: offer `mise use` for the tools the stacks need and mise.toml lacks.
+init_tools() {
+  local s t have_="" add="" node=""
+  # shortcut: reads only [tools] in ./mise.toml; tools pinned elsewhere (.mise.toml, global) get offered again.
+  have_="$(awk -F= '/^\[/ { t = ($0 == "[tools]"); next } t && NF > 1 { gsub(/["'\'' \t]/, "", $1); print $1 }' "$ROOT/mise.toml" 2>/dev/null)" || true
+  for s; do
+    for t in $(stack_tools "$s"); do
+      case "$t" in
+        node:*) [ -x "$ROOT/node_modules/.bin/${t#node:}" ] || node="$node ${t#node:}" ;;
+        *) grep -qxF "$t" <<<"$have_" || add="$add $t" ;;
+      esac
+    done
+  done
+  [ -z "$node" ] || log_warn "missing in node_modules/.bin (pnpm add -D, then pnpm install):$node"
+  case " $* " in *" powershell "*) log_warn "PowerShell checks need PSScriptAnalyzer: pwsh -c 'Install-PSResource PSScriptAnalyzer'" ;; esac
+  [ -n "$add" ] || return 0
+  if ! have mise; then
+    log_warn "mise missing: install these yourself, or the hooks fail:$add"
+    return 0
+  fi
+  if ask "Run 'mise use$add' in $ROOT (writes mise.toml, installs the tools)?"; then
+    # shellcheck disable=SC2086 # tool list split on purpose
+    (cd "$ROOT" && mise use $add) || log_warn "mise use failed: a missing tool fails the hooks"
+  else
+    log_warn "without these tools the hooks fail:$add"
+  fi
+}
+
+# init_git_hooks: hk install, unless another hook manager owns the git hooks.
+init_git_hooks() {
+  local f other="" hp
+  for f in .husky lefthook.yml lefthook.yaml .lefthook.yml .lefthook.yaml .pre-commit-config.yaml; do
+    [ ! -e "$ROOT/$f" ] || other="$other $f"
+  done
+  hp="$(git -C "$ROOT" config --get core.hooksPath || true)"
+  [ -z "$hp" ] || other="$other core.hooksPath=$hp"
+  if [ -n "$other" ]; then
+    log_warn "another git hook manager is set up ($other): not running 'hk install' (see 'hk migrate')"
+    return 0
+  fi
+  if (cd "$ROOT" && grep -qs 'hk ' "$(git rev-parse --git-path hooks/pre-commit)"); then return 0; fi
+  # `hk install --global` hooks (git config hook.hk-*) already cover every repo; a local install would run twice.
+  if git -C "$ROOT" config --get-regexp '^hook\.hk-' >/dev/null 2>&1; then
+    grep -q ' commit-msg$' <<<"$(git -C "$ROOT" config --get-regexp '^hook\.hk-.*\.event')" ||
+      log_warn "hk's global git hooks have no commit-msg hook: commit messages are not checked"
+    return 0
+  fi
+  if ! hk_ok; then
+    log_warn "hk missing: run 'hk install' once it is installed"
+  elif ask "Run 'hk install' (git pre-commit and commit-msg hooks)?"; then
+    hk --cd "$ROOT" install || log_warn "hk install failed"
+  fi
+}
+
+# init_settings: oneai's hk hooks into .claude/settings.json; everything else stays.
+init_settings() {
+  local s="$ROOT/.claude/settings.json" tmp other
+  tmp="$(mktemp -d)"
+  hooks_merge "$FILES/project/settings.json" "$s" >"$tmp/settings.json" || die "can't read $s as JSON"
+  same_json "$tmp/settings.json" "$s" || place_file "$tmp/settings.json" "$s"
+  rm -rf "$tmp"
+  other="$(jq -r --slurpfile f "$FILES/project/settings.json" '[$f[0].hooks[][].hooks[].command] as $ours
+    | (.hooks.PostToolUse, .hooks.Stop)[]?.hooks[]?.command | select(IN($ours[]) | not)' "$s" 2>/dev/null)" || true
+  [ -z "$other" ] || log_warn "these hooks in .claude/settings.json run next to hk; remove any that format, lint or test:"$'\n'"$other"
+}
+
+uninstall_settings() {
+  local s="$ROOT/.claude/settings.json" tmp
+  [ -f "$s" ] || return 0
+  tmp="$(mktemp)"
+  if ! hooks_strip "$FILES/project/settings.json" "$s" >"$tmp"; then
+    log_warn "can't read $s as JSON: left unchanged"
+  elif jq -e 'del(."$schema") == {}' "$tmp" >/dev/null; then
+    rm "$s" && log_ok "removed .claude/settings.json"
+  elif ! same_json "$tmp" "$s" && ask "Remove oneai's hooks from .claude/settings.json (backup: settings.json.oneai-bak)?"; then
+    cp "$s" "$s.oneai-bak"
+    cat "$tmp" >"$s"
+    log_ok "removed oneai's hooks from .claude/settings.json"
+  fi
+  rm -f "$tmp"
+}
+
+# init_claude_md: the "hk runs the checks" line in .claude/CLAUDE.md, for files created before it.
+init_claude_md() {
+  local f="$ROOT/.claude/CLAUDE.md" line tmp
+  [ -f "$f" ] || return 0
+  if ! grep -q 'through hk hooks' "$f"; then
+    line="$(grep -m1 'through hk hooks' "$FILES/project/CLAUDE.md.template")"
+    if ask "Add to .claude/CLAUDE.md (## Commands): '$line'?"; then
+      tmp="$(mktemp)"
+      awk -v l="$line" '{ print } /^## Commands/ && !d { print l; d = 1 } END { if (!d) { print ""; print l } }' "$f" >"$tmp"
+      cat "$tmp" >"$f"
+      rm -f "$tmp"
+      log_ok "updated .claude/CLAUDE.md"
+    fi
+  fi
+  if grep -q 'checks\.sh' "$f"; then log_warn ".claude/CLAUDE.md still mentions checks.sh: edit it by hand"; fi
+}
+
+# migrate_checks: offer to remove oneai 0.3's check scripts and what points at them.
+OLD_CHECKS=(.claude/hooks/checks.sh .claude/hooks/format.sh .claude/hooks/stop-check.sh)
+migrate_checks() {
+  local f old=() s="$ROOT/.claude/settings.json" wt="$ROOT/$WORKTRUNK_PROJECT_CONFIG_PATH" tmp
+  for f in "${OLD_CHECKS[@]}"; do [ ! -e "$ROOT/$f" ] || old+=("$f"); done
+  [ "${#old[@]}" -gt 0 ] || return 0
+  log_info "oneai 0.3 check scripts, replaced by hk: ${old[*]}; they are used here:"
+  grep -nsE '\.claude/hooks/(checks|format|stop-check)\.sh' "$s" "$wt" >&2 || true
+  if ! ask "Remove the scripts and those lines (backups: *.oneai-bak), and run 'hk check' as verify in wt.toml?"; then
+    log_warn "kept the old checks: they run next to hk until you remove them"
+    return 0
+  fi
+  for f in "${old[@]}"; do mv "$ROOT/$f" "$ROOT/$f.oneai-bak"; done
+  tmp="$(mktemp)"
+  if [ -f "$s" ] && jq "$JQ_DROP"' drop_hooks(.command | test("\\.claude/hooks/(checks|format|stop-check)\\.sh"))
+    | if .permissions.allow then .permissions.allow |= map(select(test("\\.claude/hooks/checks\\.sh") | not)) else . end' "$s" >"$tmp"; then
+    cp "$s" "$s.oneai-bak"
+    cat "$tmp" >"$s"
+  fi
+  if [ -f "$wt" ] && grep -q 'checks\.sh full' "$wt"; then
+    sed 's|bash \.claude/hooks/checks\.sh full|hk check --all -p stop -p slow|' "$wt" >"$tmp"
+    cp "$wt" "$wt.oneai-bak"
+    cat "$tmp" >"$wt"
+  fi
+  rm -f "$tmp"
+  log_ok "removed oneai 0.3's checks"
+}
+
 cmd_init() {
+  local stacks
   [ "$ROOT" = "$MAIN" ] || log_warn "$ROOT is a worktree; .oneai/ belongs to $MAIN"
   CHANGED=""
   each_file place_project
+  migrate_checks
+  init_settings
+  stacks="$(detect_stacks | tr '\n' ' ')"
+  log_info "detected stacks: $stacks"
+  # shellcheck disable=SC2086 # stack list split on purpose
+  init_hk $stacks
+  # shellcheck disable=SC2086
+  init_tools $stacks
+  init_git_hooks
+  init_claude_md
+  local tmp rendered target
+  tmp="$(mktemp -d)"
+  while IFS=$'\t' read -r rendered target; do place_file "$rendered" "$target"; done < <(quiet_skills "$ROOT/.claude" "$tmp")
+  rm -rf "$tmp"
 
   local line missing=() nl=""
   for line in "${GITIGNORE_LINES[@]}"; do
@@ -354,9 +635,16 @@ cmd_init() {
 
 cmd_uninstall() {
   log_info "removing what oneai created in $ROOT and $CLAUDE_CONFIG_DIR (edited files only after asking)"
+  local tmp
   each_file drop_file
+  uninstall_settings
+  tmp="$(mktemp)"
+  # shellcheck disable=SC2046 # stack list split on purpose
+  hk_render $(detect_stacks) >"$tmp"
+  drop_file "$tmp" "$ROOT/hk.pkl"
+  rm -f "$tmp"
   uninstall_global
-  log_info "kept: .gitignore lines, .oneai/STATE-archive.md, the TUIOS session and integrations"
+  log_info "kept: .gitignore lines, .oneai/STATE-archive.md, mise.toml, hk's git hooks ('hk uninstall'), the TUIOS session and integrations"
 }
 
 # --------------------------------------------------------------- session ---

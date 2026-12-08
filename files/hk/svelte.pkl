@@ -1,0 +1,8 @@
+  ["svelte-check"] {
+    glob = List("**/*.svelte", "**/*.ts", "**/*.js")
+    profiles = List("stop")
+    check = new CommandSpec {
+      command = "pnpm exec svelte-check --threshold error --output machine"
+      effect = "read"
+    }
+  }

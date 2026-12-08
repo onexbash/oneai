@@ -1,0 +1,5 @@
+  ["playwright"] {
+    glob = List("**/*.ts", "**/*.tsx", "**/*.svelte")
+    profiles = List("slow")
+    check = new CommandSpec { command = "pnpm exec playwright test"; effect = "write" }
+  }

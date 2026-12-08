@@ -1,0 +1,6 @@
+  // All stacks
+  ["detect_private_key"] = Builtins.detect_private_key
+  ["check_merge_conflict"] = Builtins.check_merge_conflict
+  ["trailing_whitespace"] = Builtins.trailing_whitespace
+  ["newlines"] = Builtins.newlines
+  ["typos"] = (Builtins.typos) { profiles = List("slow") }

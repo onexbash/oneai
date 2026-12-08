@@ -1,0 +1,6 @@
+  // Web (pnpm): Prettier, ESLint incl. .svelte; generated shadcn components are skipped
+  ["prettier"] = Builtins.prettier
+  ["eslint"] = (Builtins.eslint) {
+    glob = List("**/*.js", "**/*.jsx", "**/*.ts", "**/*.tsx", "**/*.svelte")
+    exclude = List("src/lib/components/ui/**", "components/ui/**")
+  }

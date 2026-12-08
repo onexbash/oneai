@@ -1,0 +1,10 @@
+  // Rust
+  ["cargo_fmt"] = Builtins.cargo_fmt
+  ["cargo_clippy"] = (Builtins.cargo_clippy) { profiles = List("stop") }
+  // shortcut: hk 2.15 has no cargo_test builtin; switch to Builtins.cargo_test once it ships.
+  ["cargo-test"] {
+    glob = List("**/*.rs", "**/Cargo.toml")
+    profiles = List("slow")
+    check = new CommandSpec { command = "cargo test"; effect = "read" }
+  }
+  ["cargo_deny"] = (Builtins.cargo_deny) { profiles = List("slow") }

@@ -1,0 +1,21 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "bash \"$CLAUDE_CONFIG_DIR/hooks/prefer-builtin-tools.sh\"", "timeout": 5 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write",
+        "hooks": [{ "type": "command", "command": "bash \"$CLAUDE_CONFIG_DIR/hooks/hk-hook.sh\" fix", "timeout": 60 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "bash \"$CLAUDE_CONFIG_DIR/hooks/hk-hook.sh\" stop", "timeout": 600 }]
+      }
+    ]
+  }
+}

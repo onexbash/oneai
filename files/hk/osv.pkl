@@ -1,0 +1,2 @@
+  // Vulnerable dependencies in lockfiles
+  ["osv_scanner"] = (Builtins.osv_scanner) { profiles = List("slow") }

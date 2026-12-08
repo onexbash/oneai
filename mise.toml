@@ -1,0 +1,8 @@
+[tools]
+gitleaks = "latest"
+hk = "2.15"
+jq = "latest"
+shellcheck = "latest"
+shfmt = "latest"
+taplo = "latest"
+typos = "latest"

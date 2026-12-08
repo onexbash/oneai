@@ -1,0 +1,2 @@
+  // YAML (incl. Azure pipelines); Ansible paths are left to ansible-lint
+  ["yamllint"] = (Builtins.yamllint) { exclude = List("playbooks/**", "roles/**", "inventory/**") }

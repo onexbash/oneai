@@ -23,7 +23,8 @@ last commit, and a normal install switches back to `main`:
 ./scripts/install.sh --dev
 ```
 
-Needs `git claude tuios wt jq`; recommends `lazygit nvim glow shellcheck shfmt`.
+Needs `git claude tuios wt jq hk` (hk ≥ 2.15; the installer offers `mise use -g hk@latest`);
+recommends `mise lazygit nvim glow`.
 
 ## Usage
 
@@ -39,13 +40,47 @@ The TUIOS session is named after the repo directory:
 2. **Jarvis**: Claude Code (70%) | `.oneai/STATE.md` live / `wt list` live
 3. **Logstream**: two shells
 
+## Checks with hk
+
+Formatting, linting, type checks and tests run through [hk](https://hk.jdx.dev) hooks, not
+through Claude: passing checks are silent, only failures go back to Claude.
+
+| Profile in `hk.pkl` | Runs | How |
+|---|---|---|
+| none | after every Claude edit, on the edited file | PostToolUse: `hk fix --safe <file>` |
+| none + pre-commit steps | on `git commit` | git hooks from `hk install` |
+| `stop` | when Claude ends a turn, on uncommitted changes | Stop: `HK_PROFILE=stop hk agent stop-hook` |
+| `slow` | full verify, before merge (Worktrunk pre-merge) | `hk check --all -p stop -p slow` |
+
+`oneai --init` detects the project's stacks (shell, zsh, PowerShell, TOML, YAML, Containerfile,
+SvelteKit/Next.js with pnpm, Go, Python/uv, Rust, OpenTofu, Ansible), writes `hk.pkl` from the
+fragments in `files/hk/` once, offers `mise use` for the tools and `hk install` for the git hooks.
+
+Both layers register the Claude hooks without running twice: the project's
+`.claude/settings.json` (committed, so teammates without oneai get them) runs
+`.claude/hooks/hk-fix.sh`; the global `hk-hook.sh` steps aside in such projects and covers every
+other repo that has an `hk.pkl`. Hook changes take effect in a new Claude Code session (`/hooks`).
+
 ## Files
 
 | Source | Goes to | Notes |
 |---|---|---|
-| `files/global/` | `$CLAUDE_CONFIG_DIR` | helper agents, the `prefer-builtin-tools.sh` hook (also registered in `settings.json`), a marked workflow block in `CLAUDE.md` |
-| `files/project/` | `<project>/.claude/` | `CLAUDE.md`, `settings.json`, `hooks/` (`checks.sh full\|fast` is the verify command). Exceptions that go to the project root: `.worktreeinclude`, `wt.toml` (to `$WORKTRUNK_PROJECT_CONFIG_PATH`, default `.config/wt.toml`), `.mcp.json` (frontends only) |
+| `files/global/` | `$CLAUDE_CONFIG_DIR` | helper agents, the hooks `prefer-builtin-tools.sh` and `hk-hook.sh` (registered in `settings.json` from `files/global/settings.json`), a marked workflow block in `CLAUDE.md` |
+| `files/project/` | `<project>/.claude/` | `CLAUDE.md`, `hooks/hk-fix.sh`, the hooks of `settings.json` (merged into yours). Exceptions that go to the project root: `.worktreeinclude`, `wt.toml` (to `$WORKTRUNK_PROJECT_CONFIG_PATH`, default `.config/wt.toml`), `.mcp.json` (frontends only) |
+| `files/hk/` | `<project>/hk.pkl` | one fragment per stack, joined once by `oneai --init` |
 | `files/state/` | `<project>/.oneai/` | `STATE.md`: goals, decisions, current work. Git-ignored |
 
-`*.template` files are created once (`{{PROJECT}}` filled in) and then belong to you. All other
-files are kept equal to oneai's copy: when one differs, `oneai --init` shows the diff and asks.
+`*.template` files and `hk.pkl` are created once (`{{PROJECT}}` filled in) and then belong to you.
+All other files are kept equal to oneai's copy: when one differs, `oneai --init` shows the diff and
+asks. A skill named `verify` or `simplify` (in `$CLAUDE_CONFIG_DIR` or the project) gets
+`disable-model-invocation: true`, so Claude doesn't run it before every commit.
+
+Projects set up with oneai 0.3: `oneai --init` offers to remove `.claude/hooks/checks.sh`,
+`format.sh`, `stop-check.sh` and the lines that use them.
+
+## Development
+
+```bash
+mise install && hk install   # tools from mise.toml, git hooks
+bash tests/init_test.sh      # also part of the full verify
+```

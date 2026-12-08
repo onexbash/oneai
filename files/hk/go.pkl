@@ -1,0 +1,23 @@
+  // Go
+  ["go_fmt"] = Builtins.go_fmt
+  ["go_imports"] = Builtins.go_imports
+  ["golangci_lint"] = (Builtins.golangci_lint) { profiles = List("stop") }
+  ["gomod_tidy"] = (Builtins.gomod_tidy) { profiles = List("stop") }
+  ["go-test-changed"] {
+    glob = "**/*.go"
+    workspace_indicator = "go.mod"
+    dir = "{{workspace}}"
+    profiles = List("stop", "!slow")
+    check = new CommandSpec {
+      command = #"go test $(for f in {{files}}; do dirname "$f"; done | sort -u | sed 's|^|./|')"#
+      effect = "read"
+    }
+  }
+  ["go-test"] {
+    glob = "**/*.go"
+    workspace_indicator = "go.mod"
+    dir = "{{workspace}}"
+    profiles = List("slow")
+    check = new CommandSpec { command = "go test -race ./..."; effect = "read" }
+  }
+  ["go_vuln_check"] = (Builtins.go_vuln_check) { profiles = List("slow") }

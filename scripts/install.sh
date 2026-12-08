@@ -1,99 +1,80 @@
 #!/usr/bin/env bash
-# Install oneai:  curl -fsSL https://raw.githubusercontent.com/onexbash/oneai/main/install.sh | bash
-# Environment:
-#   ONEAI_REF=main            branch or tag to install
-#   ONEAI_REPO=onexbash/oneai GitHub repository
-#   ONEAI_PREFIX=/usr/local   installs bin/oneai and share/oneai below it
-#   ONEAI_SRC=/path/checkout  install from a local checkout instead of GitHub
-set -eu
+# Install oneai:  curl -fsSL https://raw.githubusercontent.com/onexbash/oneai/main/scripts/install.sh | bash
+# Development:    ./scripts/install.sh --dev   (installs the current branch of this checkout)
+# Puts the repo in $XDG_DATA_HOME/oneai, copies bin/oneai to /usr/local/bin and sets up
+# the global Claude config ($CLAUDE_CONFIG_DIR) after showing the changes.
+set -euo pipefail
 
-REPO="${ONEAI_REPO:-onexbash/oneai}"
-REF="${ONEAI_REF:-main}"
-PREFIX="${ONEAI_PREFIX:-/usr/local}"
-SRC="${ONEAI_SRC:-}"
+REPO_URL="https://github.com/onexbash/oneai.git"
+RAW_URL="https://raw.githubusercontent.com/onexbash/oneai/main"
+BIN="/usr/local/bin"
 
-# -- TTY STYLES -- #
-# shellcheck disable=SC2034 # shared style block: not every script uses every style
-tty_styles() {
-  # Colors only when stdout and stderr are terminals and NO_COLOR is not set
-  if [[ -t 1 && -t 2 && -z ${NO_COLOR-} ]]; then
-    C_RED=$'\033[1;31m' C_GREEN=$'\033[1;32m' C_YELLOW=$'\033[1;33m'
-    C_BLUE=$'\033[1;34m' C_PURPLE=$'\033[1;35m' C_CYAN=$'\033[1;36m'
-    C_WHITE=$'\033[1;37m' C_GRAY=$'\033[0;90m' C_RESET=$'\033[0m'
-  else
-    C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_PURPLE="" C_CYAN="" C_WHITE="" C_GRAY="" C_RESET=""
-  fi
-  # Styled Output Variables
-  I_MSG="${C_PURPLE}" # Output Variable without Prefix for Standard Messages
-  I_SKIP="${C_GRAY}[${C_CYAN} SKIP ${C_GRAY}]${C_RESET} "
-  I_WARN="${C_GRAY}[${C_YELLOW} WARN ${C_GRAY}]${C_RESET} "
-  I_OK="${C_GRAY}[${C_GREEN} OK ${C_GRAY}]${C_RESET} "
-  I_INFO="${C_GRAY}[${C_PURPLE} INFO ${C_GRAY}]${C_RESET} "
-  I_ERR="${C_GRAY}[${C_RED} ERROR ${C_GRAY}]${C_RESET} "
-  # Styled Input Variables
-  I_INPUT="${C_GRAY}[${C_BLUE}  ${C_GRAY}]${C_RESET} "
-  I_ASK="${C_GRAY}[${C_BLUE} ? ${C_GRAY}]${C_RESET} "
-  I_YN="${C_GRAY}[${C_BLUE} y/n ${C_GRAY}]${C_RESET} "
-}
-
-# Shared Log Wrapper for Log Functions below
-_log() {
-  local style=$1
-  shift
-  printf '%s%s%s\n' "$style" "$*" "$C_RESET"
-}
-
-# Log Functions (Output)
-log_() { _log "$I_MSG" "$@"; }
-log_ok() { _log "$I_OK" "$@"; }
-log_info() { _log "$I_INFO" "$@"; }
-log_skip() { _log "$I_SKIP" "$@"; }
-log_warn() { _log "$I_WARN" "$@" >&2; }
-log_err() { _log "$I_ERR" "$@" >&2; }
-tty_styles
-
-die() {
-  log_err "$@"
+# util.sh: next to this script, or from GitHub when piped into bash (no BASH_SOURCE then).
+here=""
+[ -z "${BASH_SOURCE[0]:-}" ] || here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+if [ -n "$here" ] && [ -f "$here/util.sh" ]; then
+  # shellcheck source=/dev/null # path known only at runtime
+  source "$here/util.sh"
+else
+  # shellcheck source=/dev/null
+  source <(curl -fsSL "$RAW_URL/scripts/util.sh")
+fi
+declare -F die >/dev/null || {
+  printf 'install.sh: could not load util.sh\n' >&2 # no log_err before util.sh
   exit 1
 }
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+dev=0
+case "${1:-}" in
+  "") ;;
+  --dev) dev=1 ;;
+  *) die "unknown option: $1 (usage: install.sh [--dev])" ;;
+esac
 
-if [ -z "$SRC" ]; then
-  command -v curl >/dev/null || die "curl is required"
-  log_info "downloading $REPO@$REF"
-  curl -fsSL "https://codeload.github.com/$REPO/tar.gz/$REF" | tar -xz -C "$tmp" ||
-    die "download failed (is $REPO public and does '$REF' exist?)"
-  SRC="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-fi
-[ -f "$SRC/bin/oneai" ] && [ -d "$SRC/share/oneai/templates" ] || die "no oneai sources in $SRC"
+: "${HOME:?HOME is not set}"
+# XDG spec: a relative path is invalid and gets ignored.
+[[ ${XDG_DATA_HOME:-} == /* ]] || XDG_DATA_HOME="$HOME/.local/share"
+: "${CLAUDE_CONFIG_DIR:=$HOME/.claude}"
+[[ $CLAUDE_CONFIG_DIR == /* ]] || die "CLAUDE_CONFIG_DIR must be an absolute path: $CLAUDE_CONFIG_DIR"
 
-# Run as yourself: under sudo, `oneai global` below would write into root's Claude config.
+# Run as yourself: under sudo, the global setup below would write into root's Claude config.
 [ "$(id -u)" -ne 0 ] || die "run install.sh as your user, not with sudo: it asks for sudo itself where needed"
+command -v git >/dev/null || die "git is required"
 
-# /usr/local is owned by root on macOS: only the copy steps below run with sudo.
-SUDO=""
-mkdir -p "$PREFIX/bin" "$PREFIX/share" 2>/dev/null || true
-if [ ! -w "$PREFIX/bin" ] || [ ! -w "$PREFIX/share" ]; then
-  command -v sudo >/dev/null || die "$PREFIX is not writable and sudo is missing: use ONEAI_PREFIX=\$HOME/.local"
-  log_info "$PREFIX is owned by root: copying with sudo (you may be asked for your password)"
-  SUDO=sudo
-fi
-as() { if [ -n "$SUDO" ]; then sudo "$@"; else "$@"; fi; }
-
-as mkdir -p "$PREFIX/bin" "$PREFIX/share"
-as rm -rf "$PREFIX/share/oneai.new"
-as cp -R "$SRC/share/oneai" "$PREFIX/share/oneai.new"
-as rm -rf "$PREFIX/share/oneai"
-as mv "$PREFIX/share/oneai.new" "$PREFIX/share/oneai"
-as install -m 0755 "$SRC/bin/oneai" "$PREFIX/bin/oneai"
-
-log_ok "installed $("$PREFIX/bin/oneai" --version) to $PREFIX/bin/oneai"
-log_info "global layer: helper agents, CLAUDE.md workflow block, worktrees dir in settings.json"
-if command -v jq >/dev/null; then
-  "$PREFIX/bin/oneai" global || log_warn "global layer not updated; run 'oneai global' later"
+# Source and branch to install: GitHub's main, or with --dev this checkout's current branch.
+if [ "$dev" -eq 1 ]; then
+  src="$([ -z "$here" ] || git -C "$here" rev-parse --show-toplevel 2>/dev/null)" || src=""
+  [ -n "$src" ] || die "--dev needs a checkout: run ./scripts/install.sh --dev inside the oneai repo"
+  ref="$(git -C "$src" branch --show-current)"
+  [ -n "$ref" ] || die "$src is on a detached HEAD: check out a branch first"
+  [ -z "$(git -C "$src" status --porcelain)" ] ||
+    log_warn "--dev installs the last commit of '$ref': uncommitted changes in $src are not included"
 else
-  log_warn "jq is missing: install it, then run 'oneai global'"
+  src="$REPO_URL"
+  ref="main"
 fi
-log_info "next: oneai <path-to-repo>"
+
+# Fetch + checkout instead of pull: switches between main and dev branches, and refuses
+# (rather than overwrites) when files in the clone were changed by hand.
+log_info "installing '$ref' from $src to $XDG_DATA_HOME/oneai"
+[ -d "$XDG_DATA_HOME/oneai/.git" ] || git init --quiet "$XDG_DATA_HOME/oneai"
+git -C "$XDG_DATA_HOME/oneai" fetch --quiet "$src" "$ref" || die "could not fetch '$ref' from $src"
+git -C "$XDG_DATA_HOME/oneai" checkout --quiet -B "$ref" FETCH_HEAD ||
+  die "could not check out '$ref' in $XDG_DATA_HOME/oneai (files changed there by hand?)"
+[ -f "$XDG_DATA_HOME/oneai/bin/oneai" ] && [ -d "$XDG_DATA_HOME/oneai/files" ] ||
+  die "no oneai sources in $XDG_DATA_HOME/oneai"
+
+# /usr/local/bin is owned by root on macOS: only this copy runs with sudo.
+if [ -w "$BIN" ]; then
+  install -m 0755 "$XDG_DATA_HOME/oneai/bin/oneai" "$BIN/oneai"
+else
+  command -v sudo >/dev/null || die "$BIN is not writable and sudo is missing"
+  log_info "$BIN is owned by root: copying with sudo (you may be asked for your password)"
+  sudo install -d "$BIN"
+  sudo install -m 0755 "$XDG_DATA_HOME/oneai/bin/oneai" "$BIN/oneai"
+fi
+log_ok "installed $("$BIN/oneai" --version) ($ref) to $BIN/oneai"
+
+log_info "checking the global Claude config ($CLAUDE_CONFIG_DIR)"
+"$BIN/oneai" _global || log_warn "global config not set up; fix the above and run install.sh again"
+log_info "next: oneai --init <repo>, then oneai <repo>"

@@ -10,12 +10,18 @@ the session and gets out of the way.
 curl -fsSL https://raw.githubusercontent.com/onexbash/oneai/main/scripts/install.sh | bash
 ```
 
-The installer clones this repo to `$XDG_DATA_HOME/oneai` (default `~/.local/share/oneai`), or
-updates it if it is already there. It copies `bin/oneai` to `/usr/local/bin` (with `sudo` when
-needed) and then checks the global Claude config in `$CLAUDE_CONFIG_DIR` (default `~/.claude`). It
-shows every change as a diff and asks once before writing; replaced files are kept as `*.oneai-bak`.
-Run it again to update. Run it as your user, not with `sudo`. To install from a local checkout, use
-`ONEAI_REPO=<path> scripts/install.sh`.
+The installer puts the `main` branch of this repo in `$XDG_DATA_HOME/oneai` (default
+`~/.local/share/oneai`). It copies `bin/oneai` to `/usr/local/bin` (with `sudo` when needed),
+then checks the global Claude config in `$CLAUDE_CONFIG_DIR` (default `~/.claude`). It shows
+every change as a diff and asks once before writing; replaced files are kept as `*.oneai-bak`.
+Run it again to update. Run it as your user, not with `sudo`.
+
+To try a branch you are working on, run this from your checkout. It installs the branch's
+last commit, and a normal install switches back to `main`:
+
+```bash
+./scripts/install.sh --dev
+```
 
 Needs `git claude tuios wt jq`; recommends `lazygit nvim glow shellcheck shfmt`.
 

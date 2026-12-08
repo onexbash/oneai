@@ -8,87 +8,28 @@ ONEAI_VERSION="0.3.0"
 # ---------------------------------------------------------------- basics ---
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
-# files/ next to bin/ in a checkout, else the clone install.sh keeps.
-FILES="$(dirname "$(dirname "$SELF")")/files"
-[ -d "$FILES" ] || FILES="${XDG_DATA_HOME:-$HOME/.local/share}/oneai/files"
-CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-MARKER="oneai-managed"
-# Where Worktrunk reads project hooks; relative paths resolve from the worktree root.
-WT_PROJECT_CONFIG="${WORKTRUNK_PROJECT_CONFIG_PATH:-.config/wt.toml}"
-GITIGNORE_LINES=(.claude/settings.local.json /.oneai/ /.worktrees/)
-
-# -- TTY STYLES -- #
-# shellcheck disable=SC2034 # shared style block: not every script uses every style
-tty_styles() {
-  # Colors only when stdout and stderr are terminals and NO_COLOR is not set
-  if [[ -t 1 && -t 2 && -z ${NO_COLOR-} ]]; then
-    C_RED=$'\033[1;31m' C_GREEN=$'\033[1;32m' C_YELLOW=$'\033[1;33m'
-    C_BLUE=$'\033[1;34m' C_PURPLE=$'\033[1;35m' C_CYAN=$'\033[1;36m'
-    C_WHITE=$'\033[1;37m' C_GRAY=$'\033[0;90m' C_RESET=$'\033[0m'
-  else
-    C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_PURPLE="" C_CYAN="" C_WHITE="" C_GRAY="" C_RESET=""
-  fi
-  # Styled Output Variables
-  I_MSG="${C_PURPLE}" # Output Variable without Prefix for Standard Messages
-  I_SKIP="${C_GRAY}[${C_CYAN} SKIP ${C_GRAY}]${C_RESET} "
-  I_WARN="${C_GRAY}[${C_YELLOW} WARN ${C_GRAY}]${C_RESET} "
-  I_OK="${C_GRAY}[${C_GREEN} OK ${C_GRAY}]${C_RESET} "
-  I_INFO="${C_GRAY}[${C_PURPLE} INFO ${C_GRAY}]${C_RESET} "
-  I_ERR="${C_GRAY}[${C_RED} ERROR ${C_GRAY}]${C_RESET} "
-  # Styled Input Variables
-  I_INPUT="${C_GRAY}[${C_BLUE}  ${C_GRAY}]${C_RESET} "
-  I_ASK="${C_GRAY}[${C_BLUE} ? ${C_GRAY}]${C_RESET} "
-  I_YN="${C_GRAY}[${C_BLUE} y/n ${C_GRAY}]${C_RESET} "
-}
-
-# Shared Log Wrapper for Log Functions below
-_log() {
-  local style=$1
-  shift
-  printf '%s%s%s\n' "$style" "$*" "$C_RESET"
-}
-
-# Shared Input Wrapper for Prompts with user-input below
-# _input [-s] <style> <var_name> <message...>   (-s: hidden input, e.g. for secrets)
-_input() {
-  local __input_silent=""
-  if [[ ${1-} == -s ]]; then
-    __input_silent=1
-    shift
-  fi
-  local __input_style=$1 __input_var=$2 __input_rc=0
-  shift 2
-  printf '%s%s%s ' "$__input_style" "$*" "$C_RESET" >&2
-  # Store User Input in the Variable named by the caller
-  if [[ -n $__input_silent ]]; then
-    IFS= read -rs "${__input_var:?_input: missing variable name}" || __input_rc=$?
-    printf '\n' >&2 # hidden input: the Enter key is not echoed
-  else
-    IFS= read -r "${__input_var:?_input: missing variable name}" || __input_rc=$?
-  fi
-  return "$__input_rc"
-}
-
-# Log Functions (Output)
-log_() { _log "$I_MSG" "$@"; }
-log_ok() { _log "$I_OK" "$@"; }
-log_info() { _log "$I_INFO" "$@"; }
-log_skip() { _log "$I_SKIP" "$@"; }
-log_warn() { _log "$I_WARN" "$@" >&2; }
-log_err() { _log "$I_ERR" "$@" >&2; }
-# Log Functions (Input)
-# Usage: input_ask var_name "Please enter X:"
-input_() { _input "$I_INPUT" "$@"; }
-input_ask() { _input "$I_ASK" "$@"; }
-input_yn() { _input "$I_YN" "$@"; }
-input_secret() { _input -s "$I_ASK" "$@"; }
-
-tty_styles
-
-die() {
-  log_err "$@"
+: "${HOME:?HOME is not set}"
+# XDG spec: a relative path is invalid and gets ignored.
+[[ ${XDG_DATA_HOME:-} == /* ]] || XDG_DATA_HOME="$HOME/.local/share"
+# A checkout runs from itself (bin/ next to files/), the installed copy from install.sh's clone.
+BASE="$(dirname "$(dirname "$SELF")")"
+[ -d "$BASE/files" ] || BASE="$XDG_DATA_HOME/oneai"
+FILES="$BASE/files"
+# shellcheck source=scripts/util.sh
+source "$BASE/scripts/util.sh" 2>/dev/null || {
+  printf 'oneai: %s not found, run scripts/install.sh\n' "$BASE/scripts/util.sh" >&2 # no log_err before util.sh
   exit 1
 }
+
+: "${CLAUDE_CONFIG_DIR:=$HOME/.claude}"
+[[ $CLAUDE_CONFIG_DIR == /* ]] || die "CLAUDE_CONFIG_DIR must be an absolute path: $CLAUDE_CONFIG_DIR"
+# Where Worktrunk reads project hooks; relative paths resolve from the worktree root.
+: "${WORKTRUNK_PROJECT_CONFIG_PATH:=.config/wt.toml}"
+: "${ONEAI_TUIOS_SERVER:=}" # separate tuios daemon, for tests
+: "${TUIOS_SESSION:=}"      # set by tuios inside one of its panes
+
+MARKER="oneai-managed"
+GITIGNORE_LINES=(.claude/settings.local.json /.oneai/ /.worktrees/)
 
 # ask QUESTION: y/n on the terminal. No terminal answers no.
 ask() {
@@ -100,7 +41,7 @@ ask() {
 }
 
 # tu ARGS...: tuios, optionally against a separate daemon (ONEAI_TUIOS_SERVER, for tests).
-tu() { if [ -n "${ONEAI_TUIOS_SERVER:-}" ]; then tuios --server "$ONEAI_TUIOS_SERVER" "$@"; else tuios "$@"; fi; }
+tu() { if [ -n "$ONEAI_TUIOS_SERVER" ]; then tuios --server "$ONEAI_TUIOS_SERVER" "$@"; else tuios "$@"; fi; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # project_from DIR: sets ROOT (this checkout), MAIN (main checkout), SESSION (TUIOS session name).
@@ -135,7 +76,7 @@ TUIOS session (named after the repo directory):
   2 Jarvis      Claude Code (70%) | .oneai/STATE.md live / wt list live
   3 Logstream   two shells, 50/50
 
-The global layer (\$CLAUDE_CONFIG_DIR = $CLAUDE_CFG) is set up by scripts/install.sh.
+The global layer (\$CLAUDE_CONFIG_DIR = $CLAUDE_CONFIG_DIR) is set up by scripts/install.sh.
 EOF
 }
 
@@ -157,7 +98,7 @@ cmd_deps() {
       tuios integration install claude-code --statusline || log_warn "install failed"
     fi
   fi
-  if jq -e '.enabledPlugins["worktrunk@worktrunk"] == true' "$CLAUDE_CFG/settings.json" >/dev/null 2>&1; then
+  if jq -e '.enabledPlugins["worktrunk@worktrunk"] == true' "$CLAUDE_CONFIG_DIR/settings.json" >/dev/null 2>&1; then
     log_ok "Worktrunk Claude Code plugin enabled"
   else
     log_warn "Worktrunk Claude Code plugin not enabled (activity in 'wt list'): see worktrunk.dev, then 'claude plugin install worktrunk@worktrunk'"
@@ -254,22 +195,22 @@ has_hook() { jq -e --arg c "$HOOK_CMD" 'any(.hooks.PreToolUse[]?.hooks[]?; .comm
 
 # global_render DIR: write the desired global files to DIR; print "RENDERED<TAB>TARGET" per file.
 global_render() {
-  local out="$1" f settings="$CLAUDE_CFG/settings.json"
-  for f in "$FILES"/global/agents/*.md; do printf '%s\t%s\n' "$f" "$CLAUDE_CFG/agents/$(basename "$f")"; done
-  for f in "$FILES"/global/hooks/*.sh; do printf '%s\t%s\n' "$f" "$CLAUDE_CFG/hooks/$(basename "$f")"; done
+  local out="$1" f settings="$CLAUDE_CONFIG_DIR/settings.json"
+  for f in "$FILES"/global/agents/*.md; do printf '%s\t%s\n' "$f" "$CLAUDE_CONFIG_DIR/agents/$(basename "$f")"; done
+  for f in "$FILES"/global/hooks/*.sh; do printf '%s\t%s\n' "$f" "$CLAUDE_CONFIG_DIR/hooks/$(basename "$f")"; done
   if ! has_hook "$settings"; then
     [ -e "$settings" ] || settings=/dev/null
     jq -n --arg c "$HOOK_CMD" '(input? // {}) | .hooks.PreToolUse += [{matcher: "Bash", hooks: [{type: "command", command: $c, timeout: 5}]}]' \
-      "$settings" >"$out/settings.json" && printf '%s\t%s\n' "$out/settings.json" "$CLAUDE_CFG/settings.json"
+      "$settings" >"$out/settings.json" && printf '%s\t%s\n' "$out/settings.json" "$CLAUDE_CONFIG_DIR/settings.json"
   fi
-  if with_block "$CLAUDE_CFG/CLAUDE.md" 1 >"$out/CLAUDE.md"; then
-    printf '%s\t%s\n' "$out/CLAUDE.md" "$CLAUDE_CFG/CLAUDE.md"
+  if with_block "$CLAUDE_CONFIG_DIR/CLAUDE.md" 1 >"$out/CLAUDE.md"; then
+    printf '%s\t%s\n' "$out/CLAUDE.md" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
   else
-    log_warn "$CLAUDE_CFG/CLAUDE.md has '$BLOCK_BEGIN' but no '$BLOCK_END' line: left unchanged, fix it by hand"
+    log_warn "$CLAUDE_CONFIG_DIR/CLAUDE.md has '$BLOCK_BEGIN' but no '$BLOCK_END' line: left unchanged, fix it by hand"
   fi
 }
 
-# setup_global: show every pending change to $CLAUDE_CFG as a diff, apply all after one question.
+# setup_global: show every pending change to $CLAUDE_CONFIG_DIR as a diff, apply all after one question.
 # Writes with `cat >` so symlinked files (dotfiles) stay links.
 setup_global() {
   local tmp rendered target pending=()
@@ -283,8 +224,8 @@ setup_global() {
     diff -u "$([ -e "$target" ] && printf '%s' "$target" || printf '%s' "$tmp/none")" "$rendered" | sed -n '3,80p' >&2 || true
   done < <(global_render "$tmp")
   if [ "${#pending[@]}" -eq 0 ]; then
-    log_ok "global config in $CLAUDE_CFG is up to date"
-  elif ask "Apply these $((${#pending[@]} / 2)) change(s) to $CLAUDE_CFG (existing files backed up as *.oneai-bak)?"; then
+    log_ok "global config in $CLAUDE_CONFIG_DIR is up to date"
+  elif ask "Apply these $((${#pending[@]} / 2)) change(s) to $CLAUDE_CONFIG_DIR (existing files backed up as *.oneai-bak)?"; then
     set -- "${pending[@]}"
     while [ $# -gt 0 ]; do
       [ ! -e "$2" ] || cp "$2" "$2.oneai-bak"
@@ -301,24 +242,24 @@ setup_global() {
 
 uninstall_global() {
   local f tmp
-  for f in "$FILES"/global/agents/*.md; do drop_file "$f" "$CLAUDE_CFG/agents/$(basename "$f")"; done
-  for f in "$FILES"/global/hooks/*.sh; do drop_file "$f" "$CLAUDE_CFG/hooks/$(basename "$f")"; done
-  if has_hook "$CLAUDE_CFG/settings.json" && ask "Remove oneai's hook from ${CLAUDE_CFG/#"$HOME"/\~}/settings.json?"; then
+  for f in "$FILES"/global/agents/*.md; do drop_file "$f" "$CLAUDE_CONFIG_DIR/agents/$(basename "$f")"; done
+  for f in "$FILES"/global/hooks/*.sh; do drop_file "$f" "$CLAUDE_CONFIG_DIR/hooks/$(basename "$f")"; done
+  if has_hook "$CLAUDE_CONFIG_DIR/settings.json" && ask "Remove oneai's hook from ${CLAUDE_CONFIG_DIR/#"$HOME"/\~}/settings.json?"; then
     tmp="$(mktemp)"
     jq --arg c "$HOOK_CMD" '.hooks.PreToolUse |= map(.hooks |= map(select(.command != $c)) | select(.hooks != []))
       | if .hooks.PreToolUse == [] then del(.hooks.PreToolUse) else . end
-      | if .hooks == {} then del(.hooks) else . end' "$CLAUDE_CFG/settings.json" >"$tmp"
-    cp "$CLAUDE_CFG/settings.json" "$CLAUDE_CFG/settings.json.oneai-bak"
-    cat "$tmp" >"$CLAUDE_CFG/settings.json"
+      | if .hooks == {} then del(.hooks) else . end' "$CLAUDE_CONFIG_DIR/settings.json" >"$tmp"
+    cp "$CLAUDE_CONFIG_DIR/settings.json" "$CLAUDE_CONFIG_DIR/settings.json.oneai-bak"
+    cat "$tmp" >"$CLAUDE_CONFIG_DIR/settings.json"
     rm -f "$tmp"
     log_ok "removed the hook from settings.json (backup: settings.json.oneai-bak)"
   fi
-  if grep -q "^$BLOCK_BEGIN" "$CLAUDE_CFG/CLAUDE.md" 2>/dev/null &&
-    ask "Remove oneai's workflow block from ${CLAUDE_CFG/#"$HOME"/\~}/CLAUDE.md?"; then
+  if grep -q "^$BLOCK_BEGIN" "$CLAUDE_CONFIG_DIR/CLAUDE.md" 2>/dev/null &&
+    ask "Remove oneai's workflow block from ${CLAUDE_CONFIG_DIR/#"$HOME"/\~}/CLAUDE.md?"; then
     tmp="$(mktemp)"
-    if with_block "$CLAUDE_CFG/CLAUDE.md" 0 >"$tmp"; then
-      cp "$CLAUDE_CFG/CLAUDE.md" "$CLAUDE_CFG/CLAUDE.md.oneai-bak"
-      cat "$tmp" >"$CLAUDE_CFG/CLAUDE.md"
+    if with_block "$CLAUDE_CONFIG_DIR/CLAUDE.md" 0 >"$tmp"; then
+      cp "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$CLAUDE_CONFIG_DIR/CLAUDE.md.oneai-bak"
+      cat "$tmp" >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
       log_ok "removed the workflow block (backup: CLAUDE.md.oneai-bak)"
     else
       log_warn "CLAUDE.md has '$BLOCK_BEGIN' but no '$BLOCK_END' line: left unchanged, remove the block by hand"
@@ -354,12 +295,12 @@ each_file() {
     case "$target" in
       .oneai/* | .worktreeinclude) ;;
       wt.toml)
-        case "$WT_PROJECT_CONFIG" in /*)
-          log_warn "WORKTRUNK_PROJECT_CONFIG_PATH is absolute ($WT_PROJECT_CONFIG), shared by every repo: oneai leaves it alone"
+        case "$WORKTRUNK_PROJECT_CONFIG_PATH" in /*)
+          log_warn "WORKTRUNK_PROJECT_CONFIG_PATH is absolute ($WORKTRUNK_PROJECT_CONFIG_PATH), shared by every repo: oneai leaves it alone"
           continue
           ;;
         esac
-        target="$WT_PROJECT_CONFIG"
+        target="$WORKTRUNK_PROJECT_CONFIG_PATH"
         ;;
       .mcp.json) is_frontend "$ROOT" || continue ;;
       *) target=".claude/$target" ;;
@@ -385,16 +326,16 @@ cmd_init() {
   CHANGED=""
   each_file place_project
 
-  local line missing="" nl=""
+  local line missing=() nl=""
   for line in "${GITIGNORE_LINES[@]}"; do
-    grep -qxF "$line" "$ROOT/.gitignore" 2>/dev/null || missing="$missing$line"$'\n'
+    grep -qxF "$line" "$ROOT/.gitignore" 2>/dev/null || missing+=("$line")
   done
-  if [ -n "$missing" ]; then
-    log_info ".gitignore lacks:"
-    printf '%s' "$missing" | sed 's/^/    /' >&2
+  if [ "${#missing[@]}" -gt 0 ]; then
+    log_info ".gitignore lacks: ${missing[*]}"
     if ask "Append them to .gitignore?"; then
       [ ! -s "$ROOT/.gitignore" ] || [ -z "$(tail -c1 "$ROOT/.gitignore")" ] || nl=$'\n'
-      printf '%s# oneai: personal and per-checkout files\n%s' "$nl" "$missing" >>"$ROOT/.gitignore"
+      printf '%s# oneai: personal and per-checkout files\n' "$nl" >>"$ROOT/.gitignore"
+      printf '%s\n' "${missing[@]}" >>"$ROOT/.gitignore"
       log_ok "updated .gitignore"
     fi
   fi
@@ -403,14 +344,14 @@ cmd_init() {
     log_warn "commit the new project files, so worktrees (branched from the default branch) get them"
   fi
   # Only right after creating the project config; later changes make Worktrunk ask by itself.
-  if [[ $CHANGED == *"$WT_PROJECT_CONFIG"* ]] && have wt; then
-    log_info "Worktrunk asks once per repo before running the project hooks in $WT_PROJECT_CONFIG."
+  if [[ $CHANGED == *"$WORKTRUNK_PROJECT_CONFIG_PATH"* ]] && have wt; then
+    log_info "Worktrunk asks once per repo before running the project hooks in $WORKTRUNK_PROJECT_CONFIG_PATH."
     if ask "Approve them now ('wt config approvals add')?"; then wt -C "$ROOT" config approvals add || log_warn "approval failed"; fi
   fi
 }
 
 cmd_uninstall() {
-  log_info "removing what oneai created in $ROOT and $CLAUDE_CFG (edited files only after asking)"
+  log_info "removing what oneai created in $ROOT and $CLAUDE_CONFIG_DIR (edited files only after asking)"
   each_file drop_file
   uninstall_global
   log_info "kept: .gitignore lines, .oneai/STATE-archive.md, the TUIOS session and integrations"
@@ -437,7 +378,7 @@ create_session() {
   log_info "creating TUIOS session '$SESSION'"
   tu new "$SESSION" --detach --cwd "$MAIN" >/dev/null
   first="$(tu list-windows -s "$SESSION" --json | jq -r '.windows[0].window_id // empty')"
-  [ -z "${ONEAI_TUIOS_SERVER:-}" ] || env=(env "ONEAI_TUIOS_SERVER=$ONEAI_TUIOS_SERVER")
+  [ -z "$ONEAI_TUIOS_SERVER" ] || env=(env "ONEAI_TUIOS_SERVER=$ONEAI_TUIOS_SERVER")
 
   # 1 Coding: lazygit (top-left) / shell (bottom-left) | nvim (right 70%)
   # shellcheck disable=SC2046 # prog prints "-- PROGRAM" or nothing, split on purpose
@@ -467,7 +408,7 @@ create_session() {
 cmd_run() {
   [ -d "$MAIN/.oneai" ] || log_warn "no .oneai/ in $MAIN: run 'oneai --init' first"
   if session_exists "$SESSION"; then log_ok "session '$SESSION' exists"; else create_session; fi
-  if [ -n "${TUIOS_SESSION:-}" ]; then tu switch-session "$SESSION"; else exec tuios attach "$SESSION"; fi
+  if [ -n "$TUIOS_SESSION" ]; then tu switch-session "$SESSION"; else exec tuios attach "$SESSION"; fi
 }
 
 # _watch state|wt DIR: token-free live panes on the Jarvis workspace.
@@ -475,7 +416,7 @@ cmd_watch() {
   local what="$1" dir="$2" last="" now
   while :; do
     if [ "$what" = state ]; then
-      now="$(cat "$dir/.oneai/STATE.md" 2>/dev/null || echo "no .oneai/STATE.md yet: oneai --init")"
+      now="$(cat "$dir/.oneai/STATE.md" 2>/dev/null)" || now="no .oneai/STATE.md yet: oneai --init"
       if [ "$now" != "$last" ]; then
         clear
         if have glow; then printf '%s\n' "$now" | glow -; else printf '%s\n' "$now"; fi
@@ -517,7 +458,7 @@ main() {
         return 0
         ;;
       -V | --version)
-        echo "oneai $ONEAI_VERSION"
+        log_ "oneai $ONEAI_VERSION"
         return 0
         ;;
       -*) die "unknown option: $1 (see oneai --help)" ;;

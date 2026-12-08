@@ -4,12 +4,12 @@
 <!-- One or two lines: what this project is and who uses it. -->
 
 ## Commands
-- Full verify (format check, lint, typecheck, all tests): `just verify`. Must pass before review and merge.
-- Fast checks (`just fast`) run by themselves after each turn (Stop hook); you only see failures. A formatter runs on every edited file.
+- Full verify (format check, lint, typecheck, all tests): `bash .claude/hooks/checks.sh full`. Must pass before review and merge.
+- Fast checks (`bash .claude/hooks/checks.sh fast`) run by themselves after each turn (Stop hook); you only see failures. A formatter runs on every edited file.
 - Checks per stack live in `.claude/hooks/checks.sh`. Change them there.
 
 ## Paths
-- Tests: `tests/` (run with `just verify`)
+- Tests: `tests/` (run with the full verify)
 - Docs: `README.md`, `docs/`
 
 ## Project notes

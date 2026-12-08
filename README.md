@@ -7,12 +7,12 @@ the panes. `oneai` sets this up for a repository and gets out of the way.
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/onexbash/oneai/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/onexbash/oneai/main/scripts/install.sh | bash
 ```
 
-From a local checkout instead: `ONEAI_SRC=~/dev/repos/onexbash/oneai bash install.sh`.
+From a local checkout instead: `ONEAI_SRC=~/dev/repos/onexbash/oneai bash scripts/install.sh`.
 
-It installs to `/usr/local/bin` and `/usr/local/share/oneai`. Those belong to root on macOS, so
+It installs to `/usr/local/bin` and `/usr/local/share/oneai`. Those belong to root on MacOS, so
 only the copy steps run with `sudo` (password prompt). Run the installer itself as your user, not
 with `sudo`. Without root: `ONEAI_PREFIX=$HOME/.local`.
 

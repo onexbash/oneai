@@ -40,6 +40,15 @@ The TUIOS session is named after the repo directory:
 2. **Jarvis**: Claude Code (70%) | `.oneai/STATE.md` live / `wt list` live
 3. **Logstream**: two shells
 
+### From prompt to result
+
+1. You prompt Jarvis. It plans in plan mode and asks every open question there: the plan is the only stop.
+2. You approve. Jarvis creates a worktree (`wt switch -c <branch>`) and starts a side agent on it with the plan.
+3. The side agent works without asking: tests first, implementation, full verify, docs, commits on the branch. It never pushes or merges.
+4. The TUIOS Inbox tells you it is done. You review and `wt merge`.
+
+The rules for this live in the workflow block of the global `CLAUDE.md` (`files/global/CLAUDE.workflow.md`).
+
 ## Checks with hk
 
 Formatting, linting, type checks and tests run through [hk](https://hk.jdx.dev) hooks, not

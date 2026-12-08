@@ -15,11 +15,13 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE
 BASE="$(dirname "$(dirname "$SELF")")"
 [ -d "$BASE/files" ] || BASE="$XDG_DATA_HOME/oneai"
 FILES="$BASE/files"
-# shellcheck source=scripts/util.sh
-source "$BASE/scripts/util.sh" 2>/dev/null || {
+[ -f "$BASE/scripts/util.sh" ] || {
   printf 'oneai: %s not found, run scripts/install.sh\n' "$BASE/scripts/util.sh" >&2 # no log_err before util.sh
   exit 1
 }
+# No redirect here: tty_styles checks whether stdout/stderr are terminals while util.sh loads.
+# shellcheck source=/dev/null # path known only at runtime
+source "$BASE/scripts/util.sh"
 
 : "${CLAUDE_CONFIG_DIR:=$HOME/.claude}"
 [[ $CLAUDE_CONFIG_DIR == /* ]] || die "CLAUDE_CONFIG_DIR must be an absolute path: $CLAUDE_CONFIG_DIR"

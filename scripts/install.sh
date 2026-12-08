@@ -13,7 +13,7 @@ BIN="/usr/local/bin"
 here=""
 [ -z "${BASH_SOURCE[0]:-}" ] || here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 if [ -n "$here" ] && [ -f "$here/util.sh" ]; then
-  # shellcheck source=scripts/util.sh
+  # shellcheck source=/dev/null # path known only at runtime
   source "$here/util.sh"
 else
   # shellcheck source=/dev/null

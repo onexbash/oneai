@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
-# Install oneai:  curl -fsSL https://raw.githubusercontent.com/onexbash/oneai/main/install.sh | bash
+# Install oneai:  curl -fsSL https://raw.githubusercontent.com/onexbash/oneai/main/scripts/install.sh | bash
+# Clones (or updates) the repo in $XDG_DATA_HOME/oneai, copies bin/oneai to /usr/local/bin
+# and sets up the global Claude config ($CLAUDE_CONFIG_DIR) after showing the changes.
 # Environment:
-#   ONEAI_REF=main            branch or tag to install
-#   ONEAI_REPO=onexbash/oneai GitHub repository
-#   ONEAI_PREFIX=/usr/local   installs bin/oneai and share/oneai below it
-#   ONEAI_SRC=/path/checkout  install from a local checkout instead of GitHub
-set -eu
+#   ONEAI_REPO=<url or path>  repository to clone (default: GitHub; a local checkout installs its branch)
+set -euo pipefail
 
-REPO="${ONEAI_REPO:-onexbash/oneai}"
-REF="${ONEAI_REF:-main}"
-PREFIX="${ONEAI_PREFIX:-/usr/local}"
-SRC="${ONEAI_SRC:-}"
+REPO="${ONEAI_REPO:-https://github.com/onexbash/oneai.git}"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/oneai"
+BIN=/usr/local/bin
 
 # -- TTY STYLES -- #
 # shellcheck disable=SC2034 # shared style block: not every script uses every style
@@ -57,43 +55,31 @@ die() {
   exit 1
 }
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-
-if [ -z "$SRC" ]; then
-  command -v curl >/dev/null || die "curl is required"
-  log_info "downloading $REPO@$REF"
-  curl -fsSL "https://codeload.github.com/$REPO/tar.gz/$REF" | tar -xz -C "$tmp" ||
-    die "download failed (is $REPO public and does '$REF' exist?)"
-  SRC="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-fi
-[ -f "$SRC/bin/oneai" ] && [ -d "$SRC/share/oneai/templates" ] || die "no oneai sources in $SRC"
-
-# Run as yourself: under sudo, `oneai global` below would write into root's Claude config.
+# Run as yourself: under sudo, the global setup below would write into root's Claude config.
 [ "$(id -u)" -ne 0 ] || die "run install.sh as your user, not with sudo: it asks for sudo itself where needed"
+command -v git >/dev/null || die "git is required"
 
-# /usr/local is owned by root on macOS: only the copy steps below run with sudo.
-SUDO=""
-mkdir -p "$PREFIX/bin" "$PREFIX/share" 2>/dev/null || true
-if [ ! -w "$PREFIX/bin" ] || [ ! -w "$PREFIX/share" ]; then
-  command -v sudo >/dev/null || die "$PREFIX is not writable and sudo is missing: use ONEAI_PREFIX=\$HOME/.local"
-  log_info "$PREFIX is owned by root: copying with sudo (you may be asked for your password)"
-  SUDO=sudo
-fi
-as() { if [ -n "$SUDO" ]; then sudo "$@"; else "$@"; fi; }
-
-as mkdir -p "$PREFIX/bin" "$PREFIX/share"
-as rm -rf "$PREFIX/share/oneai.new"
-as cp -R "$SRC/share/oneai" "$PREFIX/share/oneai.new"
-as rm -rf "$PREFIX/share/oneai"
-as mv "$PREFIX/share/oneai.new" "$PREFIX/share/oneai"
-as install -m 0755 "$SRC/bin/oneai" "$PREFIX/bin/oneai"
-
-log_ok "installed $("$PREFIX/bin/oneai" --version) to $PREFIX/bin/oneai"
-log_info "global layer: helper agents, CLAUDE.md workflow block, worktrees dir in settings.json"
-if command -v jq >/dev/null; then
-  "$PREFIX/bin/oneai" global || log_warn "global layer not updated; run 'oneai global' later"
+if [ -d "$DATA/.git" ]; then
+  log_info "updating $DATA"
+  git -C "$DATA" pull --ff-only --quiet || die "could not update $DATA (local changes or diverged?)"
 else
-  log_warn "jq is missing: install it, then run 'oneai global'"
+  log_info "cloning $REPO to $DATA"
+  mkdir -p "$(dirname "$DATA")"
+  git clone --quiet "$REPO" "$DATA" || die "clone failed"
 fi
-log_info "next: oneai <path-to-repo>"
+[ -f "$DATA/bin/oneai" ] && [ -d "$DATA/files" ] || die "no oneai sources in $DATA"
+
+# /usr/local/bin is owned by root on macOS: only this copy runs with sudo.
+if [ -w "$BIN" ]; then
+  install -m 0755 "$DATA/bin/oneai" "$BIN/oneai"
+else
+  command -v sudo >/dev/null || die "$BIN is not writable and sudo is missing"
+  log_info "$BIN is owned by root: copying with sudo (you may be asked for your password)"
+  sudo install -d "$BIN"
+  sudo install -m 0755 "$DATA/bin/oneai" "$BIN/oneai"
+fi
+log_ok "installed $("$BIN/oneai" --version) to $BIN/oneai"
+
+log_info "checking the global Claude config (${CLAUDE_CONFIG_DIR:-$HOME/.claude})"
+"$BIN/oneai" _global || log_warn "global config not set up; fix the above and run install.sh again"
+log_info "next: oneai --init <repo>, then oneai <repo>"

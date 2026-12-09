@@ -1,0 +1,48 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(oneai *)",
+      "Bash(/usr/local/bin/oneai *)",
+      "Bash(wt *)",
+      "Bash(tuios *)",
+      "Bash(mkdir *)",
+      "Bash(git *)",
+      "Bash(claude plugin *)",
+      "WebFetch(domain:mise-versions.jdx.dev)",
+      "Bash(chmod +x bin/oneai tests/oneai_test.sh)",
+      "Bash(bash tests/oneai_test.sh)",
+      "Bash(gsed -i 's|^t=\"$\\(mktemp -d\\)\"$|t=\"$\\(cd \"$\\(mktemp -d\\)\" \\\\&\\\\& pwd -P\\)\" # physical path: git and Claude Code see it that way|' tests/oneai_test.sh)",
+      "Bash(shellcheck bin/oneai tests/oneai_test.sh)",
+      "Bash(gsed -i 's/local cmd=\\(wt switch/local launch=\\(wt switch/; s/cmd+=\\(--model \"\\\\$model\"\\)/launch+=\\(--model \"$model\"\\)/; s/cmd+=\\(-n \"\\\\$slug\" \"\\\\$prompt\"\\)/launch+=\\(-n \"$slug\" \"$prompt\"\\)/; s/new_win \"\\\\$slug\" 4 -- \"\\\\${cmd\\\\[@\\\\]}\"/new_win \"$slug\" 4 -- \"${launch[@]}\"/' bin/oneai)",
+      "Bash(python3 -)",
+      "Bash(shellcheck install.sh)",
+      "WebFetch(domain:api.anthropic.com)",
+      "WebFetch(domain:http-intake.logs.us5.datadoghq.com)",
+      "Bash(gsed -i '\\\\|^/\\\\.worktrees/$|d' .gitignore share/oneai/gitignore.lines)",
+      "Bash(grep -nE 'cmd=setup|uninstall\\\\\\) cmd=|cmd_deps$|setup_files$|^  if \\\\[ \"\\\\$cmd\" = uninstall|project_from \"\\\\$repo\"|Global layer|agents/explorer.md, output|oneai \\\\[options\\\\] \\\\[REPO\\\\]|What setup writes|--uninstall   Remove' bin/oneai)",
+      "Bash(shellcheck bin/oneai)",
+      "Bash(gsed -i '202s|^  case \"\\\\$prefix\" in|  # shellcheck disable=SC2088 # a literal ~/ prefix is wanted: settings.json expands it\\\\n  case \"$prefix\" in|' bin/oneai)",
+      "Bash(gsed -i 's#| Worktrunk user config | `~/.config/worktrunk/config.toml` | `worktree-path = \"~/dev/worktrees/{{ repo }}/{{ branch \\\\\\\\| sanitize }}\"`: worktrees live outside every repo, so Claude Code there loads only the worktree'\"'\"'s own CLAUDE.md. Add `~/dev/worktrees` to `permissions.additionalDirectories` in your global settings so Jarvis can read side agents'\"'\"' work |#| Worktrunk user config | `~/.config/worktrunk/config.toml` | `worktree-path = \"~/dev/worktrees/{{ repo }}/{{ branch \\\\\\\\| sanitize }}\"`: worktrees live outside every repo, so Claude Code there loads only the worktree'\"'\"'s own CLAUDE.md. `oneai global` adds that directory to the global `additionalDirectories` |#' README.md)",
+      "Bash(grep -c 'oneai global` adds' README.md)",
+      "Bash(gsed -i 's#Track with `wt list` / `tuios agent-log -w side-<branch> --recap`; merge only after my OK \\(`wt merge`\\), then `oneai metrics log`.#Track with `wt list` / `tuios agent-log -w side-<branch, / as -> --recap`. After my OK to merge: first `oneai metrics log --who side --dir <worktree> TASK`, then `wt merge` \\(it removes the worktree\\), then `tuios close-window side-<branch, / as ->`.#' share/oneai/global/CLAUDE.workflow.md)",
+      "Bash(grep -c 'first `oneai metrics log' share/oneai/global/CLAUDE.workflow.md)",
+      "Bash(gsed -i 's#tuios agent-log -w side-<branch> --recap#tuios agent-log -w side-<branch, / as -> --recap#' bin/oneai README.md)",
+      "Bash(bin/oneai global *)",
+      "Bash(bin/oneai --dry-run --no-attach .)",
+      "WebFetch(domain:github-onexbash)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(env)",
+      "Bash(bin/oneai --help)",
+      "Bash(WORKTRUNK_PROJECT_CONFIG_PATH=worktrunk.toml bin/oneai --dry-run --no-attach .)",
+      "Bash(claude --version)",
+      "Bash(bash -n /Users/onexbash/dev/repos/onexbash/oneai/tests/oneai_test.sh)",
+      "Bash(MISE_OFFLINE=1 mise registry)",
+      "Bash(MISE_OFFLINE=1 gitleaks version)",
+      "Bash(MISE_QUIET=1 bash tests/oneai_test.sh)",
+      "Bash(MISE_QUIET=1 just verify)"
+    ],
+    "deny": [
+      "Bash(git push *)"
+    ]
+  }
+}

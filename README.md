@@ -1,96 +1,124 @@
 # oneai
 
-One main Claude Code session ("Jarvis") per repository, in a ready-made TUIOS session with
-Worktrunk for worktrees. `oneai` sets up the global Claude config and the project files, opens
-the session and gets out of the way.
+A tuios session per project with Claude Code next to your editor, plus a small global Claude
+config that keeps you out of the loop between plan approval and result.
 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/onexbash/oneai/main/scripts/install.sh | bash
+git clone https://github.com/onexbash/oneai && cd oneai && ./install.sh
 ```
 
-The installer puts the `main` branch of this repo in `$XDG_DATA_HOME/oneai` (default
-`~/.local/share/oneai`). It copies `bin/oneai` to `/usr/local/bin` (with `sudo` when needed),
-then checks the global Claude config in `$CLAUDE_CONFIG_DIR` (default `~/.claude`). It shows
-every change as a diff and asks once before writing; replaced files are kept as `*.oneai-bak`.
-Run it again to update. Run it as your user, not with `sudo`.
+`install.sh` asks nothing and can be run again any time (that is also how you update):
 
-To try a branch you are working on, run this from your checkout. It installs the branch's
-last commit, and a normal install switches back to `main`:
-
-```bash
-./scripts/install.sh --dev
-```
-
-Needs `git claude tuios wt jq hk` (hk ≥ 2.15; the installer offers `mise use -g hk@latest`);
-recommends `mise lazygit nvim glow`.
+1. Installs missing `claude tuios hk jq nvim lazygit` with Homebrew, and names what it could not install.
+2. Merges the global Claude config into `$CLAUDE_CONFIG_DIR` (default `~/.claude`). Every file it
+   changes is backed up first as `<file>.oneai-bak.<time>`:
+   - `settings.json`: keeps all your keys and hooks, adds oneai's hooks once, sets
+     `askUserQuestionTimeout` only if you have none, removes the hooks of older oneai versions.
+   - `CLAUDE.md`: replaces or appends the block between the `oneai:begin workflow` / `oneai:end workflow` markers; the rest stays.
+   - `hooks/hk-gate.sh`, `hooks/plan-flow.sh`, `agents/docs-writer.md`. Agents and hooks of older oneai versions are moved to backups.
+3. Runs `tuios integration install claude-code` (agent states, Inbox, notifications).
+4. Copies `bin/oneai` to `/usr/local/bin` (`ONEAI_BIN_DIR` to change it), with `sudo` only when that directory isn't writable.
 
 ## Usage
 
 ```bash
-oneai --init [DIR]       # add oneai's project files to DIR (default: current directory)
-oneai [DIR]              # open DIR's TUIOS session (same as --run), create it if missing
-oneai --uninstall [DIR]  # remove what oneai created (edited files only after asking)
+oneai --init [DIR]   # once per project: hk init when the project has no hk config
+oneai [DIR]          # open the project's tuios session; creates or repairs it, then attaches
 ```
 
-The TUIOS session is named after the repo directory:
+DIR defaults to the current directory; its git root is the project and names the session.
+`--init` only creates files that are missing and says which; it lists leftovers of older oneai
+versions but leaves them in place.
 
-1. **Coding**: lazygit / shell | nvim
-2. **Jarvis**: Claude Code (70%) | `.oneai/STATE.md` live / `wt list` live
-3. **Logstream**: two shells
+| Workspace | Panes |
+|---|---|
+| 1 Coding | lazygit top left (30% × 50%), your shell bottom left, nvim right (70%, full height) |
+| 2 oneai | Claude Code (70%), `inbox` (30%) |
+| 3 state | `PROJECT.md`, live |
 
-### From prompt to result
+Run `oneai` again at any time: missing panes come back, running ones are never closed or
+restarted, and the workspaces return to 1, 2, 3. The Claude pane is found even after Claude
+renames it. Missing nvim or lazygit: that pane opens a shell.
 
-1. You prompt Jarvis. It plans in plan mode and asks every open question there: the plan is the only stop.
-2. You approve. Jarvis creates a worktree (`wt switch -c <branch>`) and starts a side agent on it with the plan.
-3. The side agent works without asking: tests first, implementation, full verify, docs, commits on the branch. It never pushes or merges.
-4. The TUIOS Inbox tells you it is done. You review and `wt merge`.
+**The Inbox can't be a pane.** tuios shows its agents view only as a full-screen overlay
+(`ctrl+b i`). The `inbox` pane is the closest thing: it shows `tuios list-attention` (what waits for
+you in any session) and the agents of this session, redrawn on every agent-state event, with no
+polling. It is read-only: answer with `ctrl+b i`, jump with `ctrl+b o`. Notifications come from the
+tuios integration.
 
-The rules for this live in the workflow block of the global `CLAUDE.md` (`files/global/CLAUDE.workflow.md`).
+## From prompt to result
 
-## Checks with hk
+1. You prompt. For anything beyond a small change Claude switches to plan mode, explores, and
+   asks all its questions there at once. Unanswered questions continue on their own after 5
+   minutes (`askUserQuestionTimeout`).
+2. You approve the plan with "Yes, and use auto mode" (or "auto-accept edits" where your org turns
+   auto mode off). That is your only stop.
+3. A hook tells Claude to start `docs-writer` in the background and to implement without asking.
+   docs-writer (Sonnet, no code tools) records the plan's decisions and results in `PROJECT.md` and
+   updates the user docs while Claude works. Claude never waits for it.
+4. When Claude finishes a turn after editing files, `hk-gate.sh` runs `hk fix` once on the changes.
+   Claude is sent back only for what hk couldn't fix, and never twice for the same failure. Tools
+   hk.pkl names but that aren't installed are reported to you, not to Claude.
+5. Claude ends with a summary, test evidence and the choices it made. `PROJECT.md` is loaded at the
+   start of every session.
 
-Formatting, linting, type checks and tests run through [hk](https://hk.jdx.dev) hooks, not
-through Claude: passing checks are silent, only failures go back to Claude.
+### Permissions
 
-| Profile in `hk.pkl` | Runs | How |
-|---|---|---|
-| none | after every Claude edit, on the edited file | PostToolUse: `hk fix --safe <file>` |
-| none + pre-commit steps | on `git commit` | git hooks from `hk install` |
-| `stop` | when Claude ends a turn, on uncommitted changes | Stop: `HK_PROFILE=stop hk agent stop-hook` |
-| `slow` | full verify, before merge (Worktrunk pre-merge) | `hk check --all -p stop -p slow` |
+oneai starts Claude with `--permission-mode auto`. Where your org disables auto mode, Claude falls
+back to manual mode without saying so. For that case the Claude pane also gets
+`--settings` with `permissions.allow: ["Edit(./**)"]` (edits inside the project) and
+`sandbox.enabled` + `autoAllowBashIfSandboxed` (Bash runs in the OS sandbox without a prompt; what
+needs more asks you). This applies only to the pane oneai starts, and managed settings still win.
 
-`oneai --init` detects the project's stacks (shell, zsh, PowerShell, TOML, YAML, Containerfile,
-SvelteKit/Next.js with pnpm, Go, Python/uv, Rust, OpenTofu, Ansible), writes `hk.pkl` from the
-fragments in `files/hk/` once, offers `mise use` for the tools and `hk install` for the git hooks.
+## What changed, and why
 
-Both layers register the Claude hooks without running twice: the project's
-`.claude/settings.json` (committed, so teammates without oneai get them) runs
-`.claude/hooks/hk-fix.sh`; the global `hk-hook.sh` steps aside in such projects and covers every
-other repo that has an `hk.pkl`. Hook changes take effect in a new Claude Code session (`/hooks`).
+oneai used to do much more and was slower than a plain Claude Code session. Kept: plan mode with all
+questions up front, the plan approval as the only stop, the tuios integration. Replaced: the
+per-edit hk hook and `hk agent stop-hook` by one `hk fix` at the end of a turn; `doc-writer` after
+the verify by `docs-writer` in parallel; `.oneai/STATE.md` written by the main session by
+`PROJECT.md` written by docs-writer. Removed:
+
+| Removed | Why |
+|---|---|
+| Side agent in a new Worktrunk worktree after approval | It re-explored what the planning session already knew, worktree setup cost time, and every task needed a review and merge. |
+| `prefer-builtin-tools.sh` and the Bash rules in CLAUDE.md | Every deny cost a model round trip, and the rules only avoided permission prompts that the permission setup above now handles. |
+| `explorer`, `output-reader`, `test-writer` agents | Built-in Explore covers the first; Claude Code already keeps long output out of context; tests written blind before the code were an extra sequential step. |
+| hk.pkl generator, stack detection | `hk init` detects the stack itself. |
+| Uninstall, migrations, curl installer, all interactive questions | Not needed; install backs up instead of asking. |
+| Starting Claude without the user's permission flags | The old Claude pane ran in default mode and stopped for permissions. |
 
 ## Files
 
-| Source | Goes to | Notes |
-|---|---|---|
-| `files/global/` | `$CLAUDE_CONFIG_DIR` | helper agents, the hooks `prefer-builtin-tools.sh` and `hk-hook.sh` (registered in `settings.json` from `files/global/settings.json`), a marked workflow block in `CLAUDE.md` |
-| `files/project/` | `<project>/.claude/` | `CLAUDE.md`, `hooks/hk-fix.sh`, the hooks of `settings.json` (merged into yours). Exceptions that go to the project root: `.worktreeinclude`, `wt.toml` (to `$WORKTRUNK_PROJECT_CONFIG_PATH`, default `.config/wt.toml`) |
-| `files/hk/` | `<project>/hk.pkl` | one fragment per stack, joined once by `oneai --init` |
-| `files/state/` | `<project>/.oneai/` | `STATE.md`: goals, decisions, current work. Git-ignored |
+| In this repo | Installed to |
+|---|---|
+| `install.sh` | run from the clone |
+| `bin/oneai` | `/usr/local/bin/oneai` |
+| `claude/CLAUDE.md` | marked block in `$CLAUDE_CONFIG_DIR/CLAUDE.md` |
+| `claude/settings.json` | merged into `$CLAUDE_CONFIG_DIR/settings.json` |
+| `claude/hooks/hk-gate.sh`, `claude/hooks/plan-flow.sh` | `$CLAUDE_CONFIG_DIR/hooks/` |
+| `claude/agents/docs-writer.md` | `$CLAUDE_CONFIG_DIR/agents/` |
 
-`*.template` files and `hk.pkl` are created once (`{{PROJECT}}` filled in) and then belong to you.
-All other files are kept equal to oneai's copy: when one differs, `oneai --init` shows the diff and
-asks. A skill named `verify` or `simplify` (in `$CLAUDE_CONFIG_DIR` or the project) gets
-`disable-model-invocation: true`, so Claude doesn't run it before every commit.
+## Not verified
 
-Projects set up with oneai 0.3: `oneai --init` offers to remove `.claude/hooks/checks.sh`,
-`format.sh`, `stop-check.sh` and the lines that use them. In any project it also offers to remove
-hook entries in `.claude/settings.json` whose `.claude/hooks/` script no longer exists.
+Tested here: install into throwaway config dirs (fresh, existing config, second run), both hooks,
+`oneai --init`, and the full layout on a separate tuios server (fresh, repair, renamed Claude pane,
+workspace 1 closed, nvim missing), plus the `inbox` and `state` panes rendering. Not tested:
+
+- `install.sh` against your real `~/.claude` / `$CLAUDE_CONFIG_DIR` and the Homebrew installs.
+- Auto mode for your account, and a real Claude session going through plan approval → docs-writer.
+- The Claude pane was tested with a stub `claude`, not the real one.
+
+Checked against the docs only: hook commands run through `sh -c`, so the
+`${CLAUDE_CONFIG_DIR:-$HOME/.claude}` paths expand; `askUserQuestionTimeout: "5m"` is a valid
+value and needs Claude Code 2.1.200 or later.
 
 ## Development
 
 ```bash
-mise install && hk install   # tools from mise.toml, git hooks
-bash tests/init_test.sh      # also part of the full verify
+mise install && hk install                     # tools, git hooks
+hk check --all -p slow                         # full verify, runs tests/oneai_test.sh
 ```
+
+The tuios part of the tests needs to create its own tuios server, so it is skipped inside a sandbox.

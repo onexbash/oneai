@@ -1,7 +1,7 @@
 amends "hk:/Config.pkl"
 import "hk:/Builtins.pkl"
 
-// Profiles: none = after every edit, "stop" = end of each Claude turn, "slow" = full verify.
+// Profiles: none = at the end of each Claude turn (hk-gate), "slow" = full verify.
 steps {
   ["detect_private_key"] = Builtins.detect_private_key
   ["check_merge_conflict"] = Builtins.check_merge_conflict
@@ -14,10 +14,10 @@ steps {
   ["shellcheck"] = Builtins.shellcheck
   ["check_executables_have_shebangs"] = Builtins.check_executables_have_shebangs
   ["check_shebang_scripts_are_executable"] = Builtins.check_shebang_scripts_are_executable
-  ["init-test"] {
-    glob = List("bin/oneai", "scripts/**", "files/**", "tests/**")
+  ["oneai-test"] {
+    glob = List("bin/oneai", "install.sh", "claude/**", "tests/**")
     profiles = List("slow")
-    check = new CommandSpec { command = "bash tests/init_test.sh"; effect = "read" }
+    check = new CommandSpec { command = "bash tests/oneai_test.sh"; effect = "read" }
   }
 
   // TOML

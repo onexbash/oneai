@@ -1,5 +1,0 @@
-  ["molecule"] {
-    glob = List("roles/**", "**/molecule/**")
-    profiles = List("slow")
-    check = new CommandSpec { command = "molecule test"; effect = "write" }
-  }

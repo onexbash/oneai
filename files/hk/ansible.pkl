@@ -1,5 +1,0 @@
-  // Ansible: only Ansible paths (not pipelines or compose files)
-  ["ansible_lint"] = (Builtins.ansible_lint) {
-    glob = List("playbooks/**", "roles/**", "inventory/**")
-    profiles = List("stop")
-  }

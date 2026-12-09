@@ -1,2 +1,0 @@
-  // Containerfile / Dockerfile
-  ["hadolint"] = Builtins.hadolint

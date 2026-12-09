@@ -3,6 +3,7 @@
 #   mark  (PostToolUse Edit|Write|NotebookEdit)  remember that this session changed files
 #   stop  (Stop)  only after changes: hk fixes what it can, then Claude is sent back only for
 #                 what is left. The same failures never block twice, missing tools never block.
+#                 Waits while a background subagent (test-writer, docs-writer) still writes files.
 set -u
 input=$(cat)
 sid=$(jq -r '.session_id // "default"' <<<"$input")
@@ -25,6 +26,9 @@ esac
 find "$dir" -type f -mtime +7 -delete 2>/dev/null # markers of old sessions
 # Nothing edited since the last clean run, or no hk on this machine: done.
 [ -e "$dirty" ] || exit 0
+# A background subagent is still writing: keep the marker, its report resumes Claude and the
+# next Stop checks everything. Background shells (a dev server) don't count.
+jq -e 'any(.background_tasks[]?; .type == "subagent" and .status == "running")' <<<"$input" >/dev/null 2>&1 && exit 0
 command -v hk >/dev/null 2>&1 || exit 0
 cwd=$(jq -r '.cwd // empty' <<<"$input")
 cd "${cwd:-.}" 2>/dev/null || exit 0

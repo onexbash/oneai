@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for install.sh, the hk-gate / plan-flow hooks, `oneai --init` and the tuios session layout.
+# Tests for install.sh, the hk-gate / plan-flow / prefer-builtin-tools hooks, `oneai --init` and the tuios session layout.
 # Needs git, jq, hk, tuios (the tuios part runs outside a sandbox, else it is skipped). Prints only failures; exit 1 if any.
 set -u
 
@@ -129,11 +129,15 @@ cfg="$CLAUDE_CONFIG_DIR"
 inst fresh
 check "install: hk-gate.sh executable" test -x "$cfg/hooks/hk-gate.sh"
 check "install: plan-flow.sh executable" test -x "$cfg/hooks/plan-flow.sh"
+check "install: prefer-builtin-tools.sh executable" test -x "$cfg/hooks/prefer-builtin-tools.sh"
 check "install: docs-writer.md" test -f "$cfg/agents/docs-writer.md"
+check "install: test-writer.md" cmp "$cfg/agents/test-writer.md" "$here/claude/agents/test-writer.md"
 check "install: oneai binary executable" test -x "$ONEAI_BIN_DIR/oneai"
 check "install: CLAUDE.md has the workflow marker" grep -q '<!-- oneai:begin workflow' "$cfg/CLAUDE.md"
 check "install: askUserQuestionTimeout set" jq -e 'has("askUserQuestionTimeout")' "$cfg/settings.json"
-for p in 'hk-gate.sh" mark' 'hk-gate.sh" stop' 'plan-flow.sh" session-start' 'plan-flow.sh" plan-approved'; do
+ours=('hk-gate.sh" mark' 'hk-gate.sh" stop' 'plan-flow.sh" session-start' 'plan-flow.sh" plan-approved'
+  '.claude}/hooks/prefer-builtin-tools.sh"')
+for p in "${ours[@]}"; do
   expect_count "install fresh" "$cfg/settings.json" "$p" 1
 done
 
@@ -154,17 +158,20 @@ s="$cfg/settings.json"
 check "old: env kept" jq -e '.env.A == "1"' "$s"
 check "old: askUserQuestionTimeout kept" jq -e '.askUserQuestionTimeout == "9m"' "$s"
 expect_count "old: your hook kept" "$s" 'echo mine' 1
-expect_count "old: prefer-builtin-tools hook removed" "$s" 'prefer-builtin-tools.sh' 0
+expect_count "old: legacy prefer-builtin-tools hook removed" "$s" 'CLAUDE_CONFIG_DIR/hooks/prefer-builtin-tools.sh' 0
 expect_count "old: hk-hook hook removed" "$s" 'hk-hook.sh' 0
-for p in 'hk-gate.sh" mark' 'hk-gate.sh" stop' 'plan-flow.sh" session-start' 'plan-flow.sh" plan-approved'; do
+for p in "${ours[@]}"; do
   expect_count "old: ours present once" "$s" "$p" 1
 done
 check "old: CLAUDE.md keeps your text" grep -q '^# mine' "$cfg/CLAUDE.md"
 check "old: CLAUDE.md drops the old block" bash -c '! grep -q "old rule" "$1"' _ "$cfg/CLAUDE.md"
 check "old: CLAUDE.md has one begin marker" test "$(grep -c '<!-- oneai:begin workflow' "$cfg/CLAUDE.md")" = 1
+check "old: explorer.md gone" test ! -e "$cfg/agents/explorer.md"
 for f in agents/explorer.md agents/test-writer.md hooks/prefer-builtin-tools.sh; do
-  check "old: $f gone" test ! -e "$cfg/$f"
   check "old: $f backed up" compgen -G "$cfg/$f.oneai-bak.*"
+done
+for f in agents/test-writer.md hooks/prefer-builtin-tools.sh; do
+  check "old: $f replaced by the new one" cmp "$cfg/$f" "$here/claude/$f"
 done
 check "old: mine.md untouched" cmp "$cfg/agents/mine.md" "$work/mine.md.orig"
 check "old: settings.json backed up" compgen -G "$cfg/settings.json.oneai-bak.*"
@@ -224,6 +231,18 @@ gate mark s2 "$d" >/dev/null
 out="$(gate stop s2 "$d")" || fail "gate: stop exit code (repeat)"
 jqt "gate: same failure only warns" "$out" '(.systemMessage | length > 0) and (has("decision") | not)'
 
+# A background subagent still writing: no check yet, the marker stays. A background shell doesn't count.
+bgstop() { # SID DIR TYPE
+  jq -nc --arg s "$1" --arg c "$2" --arg t "$3" '{session_id: $s, cwd: $c, background_tasks: [{type: $t, status: "running"}]}' |
+    bash "$gate" stop 2>/dev/null
+}
+gate mark s7 "$d" >/dev/null
+out="$(bgstop s7 "$d" subagent)" || fail "gate: stop exit code (background subagent)"
+[ -z "$out" ] || fail "gate: running background subagent must print nothing: '$out'"
+check "gate: running background subagent keeps the marker" test -e "$XDG_STATE_HOME/claude-hk-gate/s7.dirty"
+out="$(bgstop s7 "$d" shell)" || fail "gate: stop exit code (background shell)"
+jqt "gate: a background shell doesn't hold the check back" "$out" '.decision == "block"'
+
 d="$(grepo g3 "$missing")"
 printf 'x\n' >"$d/x.txt"
 gate mark s3 "$d" >/dev/null
@@ -257,8 +276,69 @@ grep -q 'unique-project-text-42' <<<"$out" || fail "plan-flow: PROJECT.md conten
 j="$(jq -nc --arg c "$d" --arg p "$d/plans/p.md" '{cwd: $c, tool_response: {filePath: $p}}')"
 out="$(flowrun plan-approved "$j")" || fail "plan-flow: plan-approved exit code"
 jqt "plan-flow: event name" "$out" '.hookSpecificOutput.hookEventName == "PostToolUse"'
-jqt "plan-flow: mentions docs-writer and plan file" "$out" \
-  '.hookSpecificOutput.additionalContext | contains("docs-writer") and contains("/plans/p.md")'
+jqt "plan-flow: mentions both agents and the plan file" "$out" \
+  '.hookSpecificOutput.additionalContext | contains("docs-writer") and contains("test-writer") and contains("/plans/p.md")'
+
+# --- prefer-builtin-tools.sh ---
+pbt() { # WANT CMD: WANT is the tool the deny names (Read, Edit, Write) or allow
+  local got
+  got="$(jq -nc --arg c "$2" '{tool_input: {command: $c}}' | bash "$pbt" 2>/dev/null |
+    jq -r '.hookSpecificOutput | select(.permissionDecision == "deny") | .permissionDecisionReason | capture("Use the (?<t>[A-Za-z]+) tool").t')"
+  [ "${got:-allow}" = "$1" ] || fail "prefer-builtin-tools: '$2' gives ${got:-allow}, want $1"
+}
+pbt="$here/claude/hooks/prefer-builtin-tools.sh"
+nl=$'\n'
+# shellcheck disable=SC2016 # commands as Claude writes them, never expanded here
+{
+  pbt Read 'cat README.md'
+  pbt Read 'head -n 20 src/a.ts'
+  pbt Read 'tail -50 log.txt'
+  pbt Read 'nl -b a f.sh'
+  pbt Read 'cat -n f.sh | head -20'
+  pbt Read 'cat f.txt | grep foo'
+  pbt Read "sed -n '10,20p' f.txt"
+  pbt Read 'sed -n -e 5p f.txt'
+  pbt Read 'cd src && cat a.txt'
+  pbt Read 'FOO=1 cat f.txt 2>/dev/null'
+  pbt Read "find . -name '*.ts' -exec cat {} \\;"
+  pbt Read 'ls src | xargs cat'
+  pbt Read 'cat f.txt # bash-fallback: the marker is ignored for viewing'
+  pbt Edit "sed -i 's/a/b/' f.txt"
+  pbt Edit "sed -i.bak -e 's/a/b/' f.txt"
+  pbt Edit "gsed --in-place 's/a/b/' f.txt"
+  pbt Edit "perl -pi -e 's/a/b/' f.txt"
+  pbt Edit "awk -i inplace '{print}' f.txt"
+  pbt Edit "find . -name '*.go' -exec sed -i 's/a/b/' {} +"
+  pbt Edit "rg -l foo | xargs sed -i 's/foo/bar/'"
+  pbt Edit "python3 - <<'EOF'${nl}print(1)${nl}EOF${nl}sed -i 's/a/b/' f.txt"
+  pbt Write 'echo hi > f.txt'
+  pbt Write 'echo hi >f.txt'
+  pbt Write "printf '%s\\n' a >> f.txt"
+  pbt Write "cat > f.txt <<'EOF'${nl}line${nl}EOF"
+  pbt Write "git status${nl}cat > notes.md <<EOF${nl}hello${nl}EOF"
+  pbt Write 'echo x | tee out.txt'
+  pbt allow 'make 2>&1 | tail -20'
+  pbt allow 'npx vitest run 2>&1 | tail -30'
+  pbt allow 'docker logs app | head -50'
+  pbt allow 'cat f.json | jq .'
+  pbt allow 'tail -f log.txt'
+  pbt allow 'tail -n 20 -F app.log'
+  pbt allow 'cat a.txt b.txt > c.txt'
+  pbt allow 'head -c 100 /dev/urandom | base64'
+  pbt allow "awk '{s+=\$1} END {print s}' data.csv"
+  pbt allow "sed 's/a/b/' f.txt"
+  pbt allow 'git log | sed -n 1,5p'
+  pbt allow 'echo hello'
+  pbt allow 'echo hello > /dev/null'
+  pbt allow 'echo oops >&2'
+  pbt allow 'grep -n foo f.txt'
+  pbt allow "git commit -m \"\$(cat <<'EOF'${nl}Subject${nl}${nl}cat body.txt${nl}EOF${nl})\""
+  pbt allow "cat <<EOF | kubectl apply -f -${nl}cat secret.txt${nl}EOF"
+  pbt allow "sed -i 's/a/b/' f.txt # bash-fallback: one regex over 200 files"
+  pbt allow "echo hi > f.txt # bash-fallback: Write can't set the file mode"
+}
+check "prefer-builtin-tools: no jq on PATH fails open" \
+  bash -c '[ -z "$(printf "%s" "{\"tool_input\":{\"command\":\"cat f\"}}" | PATH=/nonexistent /bin/bash "$1")" ]' _ "$pbt"
 
 # --- oneai --init ---
 init() { "$oneai" --init "$1" >"$work/log" 2>&1 </dev/null || fail "oneai --init $1: $(<"$work/log")"; }

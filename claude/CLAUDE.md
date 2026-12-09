@@ -6,7 +6,7 @@ Plan first, then work alone:
 - Everything else: switch to plan mode yourself before you edit anything. In plan mode:
   1. Explore the code and research what you need. Run independent reads and searches in parallel.
   2. Weigh two or three viable approaches and pick the best one.
-  3. Present a short, scannable plan: goal, chosen approach and why (one line per rejected alternative), steps, files touched, how you'll verify it, and any open decision with the default you'll take.
+  3. Present a short, scannable plan: goal, acceptance criteria, the public interface it adds or changes (names, signatures, routes, file paths), chosen approach and why (one line per rejected alternative), steps, files touched, how you'll verify it, and any open decision with the default you'll take.
 - Ask questions only in plan mode, all at once, and only when the answer changes the plan. Otherwise take the sensible default and say so in the plan.
 
 Checks:

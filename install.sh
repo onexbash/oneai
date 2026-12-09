@@ -151,29 +151,29 @@ with_block() {
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-for f in hooks/hk-gate.sh hooks/plan-flow.sh agents/docs-writer.md; do
+for f in hooks/hk-gate.sh hooks/plan-flow.sh hooks/prefer-builtin-tools.sh agents/docs-writer.md agents/test-writer.md; do
   write "$src/claude/$f" "$cfg/$f"
 done
-chmod +x "$cfg/hooks/hk-gate.sh" "$cfg/hooks/plan-flow.sh"
+chmod +x "$cfg/hooks/hk-gate.sh" "$cfg/hooks/plan-flow.sh" "$cfg/hooks/prefer-builtin-tools.sh"
 
 # oneai 0.x files, replaced by the above: their hooks and agents slowed Claude down.
-for f in agents/doc-writer.md agents/explorer.md agents/output-reader.md agents/test-writer.md \
-  hooks/prefer-builtin-tools.sh hooks/hk-hook.sh; do
+for f in agents/doc-writer.md agents/explorer.md agents/output-reader.md hooks/hk-hook.sh; do
   if grep -qsE 'oneai-managed|installed by oneai' "$cfg/$f"; then
     mv "$cfg/$f" "$cfg/$f.oneai-bak.$stamp"
     log_ok "removed old $cfg/$f (backup: $f.oneai-bak.$stamp)"
   fi
 done
 
-# settings.json: every key and hook kept; oneai 0.x hooks dropped; ours added once (matched by
-# command); askUserQuestionTimeout only when unset.
+# settings.json: every key and hook kept; oneai 0.x hook commands dropped (ours stay where they
+# are); ours added once (matched by command); askUserQuestionTimeout only when unset.
 settings="$cfg/settings.json"
 if [ -e "$settings" ]; then cp "$settings" "$tmp/current.json"; else echo '{}' >"$tmp/current.json"; fi
 jq --slurpfile f "$src/claude/settings.json" '
-  def drop_old: if .hooks == null then . else
-    .hooks |= (map_values(map(.hooks |= map(select((.command // "") | test("prefer-builtin-tools\\.sh|hk-hook\\.sh") | not)))
-      | map(select(.hooks != []))) | with_entries(select(.value != []))) end;
-  drop_old
+  [$f[0].hooks[][].hooks[].command] as $ours
+  | def old: (.command // "") | test("prefer-builtin-tools\\.sh|hk-hook\\.sh") and (IN($ours[]) | not);
+  if .hooks == null then . else
+    .hooks |= (map_values(map(.hooks |= map(select(old | not))) | map(select(.hooks != []))) | with_entries(select(.value != [])))
+  end
   | reduce ($f[0].hooks | to_entries[]) as $e (.; reduce $e.value[] as $g (.;
       if any(.hooks[$e.key][]?.hooks[]?; .command == $g.hooks[0].command) then . else .hooks[$e.key] += [$g] end))
   | .askUserQuestionTimeout //= $f[0].askUserQuestionTimeout' "$tmp/current.json" >"$tmp/settings.json" ||

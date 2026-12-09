@@ -1,10 +1,5 @@
 .DS_Store
 .env*
 !.env.template
-# oneai: personal and per-checkout files
-# no .claude/ in this repo: project files live in files/project/
 /.claude/
-/.oneai/
 /.worktrees/
-# copies kept until tests and verify come back
-/.old/

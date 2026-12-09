@@ -1,0 +1,40 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+// Profiles: none = at the end of each Claude turn (hk-gate), "slow" = full verify.
+steps {
+  ["detect_private_key"] = Builtins.detect_private_key
+  ["check_merge_conflict"] = Builtins.check_merge_conflict
+  ["trailing_whitespace"] = Builtins.trailing_whitespace
+  ["newlines"] = Builtins.newlines
+  ["typos"] = (Builtins.typos) { profiles = List("slow") }
+
+  // Shell
+  ["shfmt"] = Builtins.shfmt
+  ["shellcheck"] = Builtins.shellcheck
+  ["check_executables_have_shebangs"] = Builtins.check_executables_have_shebangs
+  ["check_shebang_scripts_are_executable"] = Builtins.check_shebang_scripts_are_executable
+  ["oneai-test"] {
+    glob = List("bin/oneai", "install.sh", "claude/**", "tests/**")
+    profiles = List("slow")
+    check = new CommandSpec { command = "bash tests/oneai_test.sh"; effect = "read" }
+  }
+
+  // TOML
+  ["taplo"] = Builtins.taplo
+}
+
+hooks {
+  ["pre-commit"] {
+    steps {
+      ["gitleaks"] = (Builtins.gitleaks) { scan = "staged" }
+      ["no_commit_to_branch"] = Builtins.no_commit_to_branch
+      ["check_added_large_files"] = Builtins.check_added_large_files
+    }
+  }
+  ["commit-msg"] {
+    steps {
+      ["check_conventional_commit"] = Builtins.check_conventional_commit
+    }
+  }
+}

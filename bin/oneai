@@ -589,12 +589,33 @@ migrate_checks() {
   log_ok "removed oneai 0.3's checks"
 }
 
+# drop_dead_hooks: offer to remove settings.json hooks that run a .claude/hooks script that is gone.
+drop_dead_hooks() {
+  local s="$ROOT/.claude/settings.json" f dead=() tmp
+  [ -f "$s" ] || return 0
+  while IFS= read -r f; do [ -e "$ROOT/$f" ] || dead+=("$f"); done < <(
+    jq -r '.hooks[]?[]?.hooks[]?.command // empty' "$s" 2>/dev/null | grep -oE '\.claude/hooks/[A-Za-z0-9._-]+' | sort -u
+  )
+  [ "${#dead[@]}" -gt 0 ] || return 0
+  log_warn "hooks in .claude/settings.json run scripts that don't exist: ${dead[*]}"
+  ask "Remove those hook entries (backup: settings.json.oneai-bak)?" || return 0
+  tmp="$(mktemp)"
+  if jq "$JQ_DROP"' drop_hooks((.command // "") as $c | any($ARGS.positional[]; . as $p | $c | contains($p)))' \
+    --args "${dead[@]}" <"$s" >"$tmp"; then
+    [ -e "$s.oneai-bak" ] || cp "$s" "$s.oneai-bak" # keep the first backup: migrate_checks may have just made one
+    cat "$tmp" >"$s"
+    log_ok "removed the dead hook entries"
+  fi
+  rm -f "$tmp"
+}
+
 cmd_init() {
   local stacks
   [ "$ROOT" = "$MAIN" ] || log_warn "$ROOT is a worktree; .oneai/ belongs to $MAIN"
   CHANGED=""
   each_file place_project
   migrate_checks
+  drop_dead_hooks
   init_settings
   stacks="$(detect_stacks | tr '\n' ' ')"
   log_info "detected stacks: $stacks"

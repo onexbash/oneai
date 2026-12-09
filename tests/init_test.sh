@@ -111,7 +111,8 @@ for f in checks format stop-check; do : >"$d/.claude/hooks/$f.sh"; done
 # shellcheck disable=SC2016 # literal $CLAUDE_PROJECT_DIR, as in settings.json
 jq -n '{env: {A: "1"}, permissions: {allow: ["Bash(bash .claude/hooks/checks.sh full)", "Bash(ls)"]},
   hooks: {PostToolUse: [{matcher: "Edit", hooks: [{type: "command", command: "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/format.sh\""}]}],
-    Stop: [{hooks: [{type: "command", command: "echo mine"}]}]}}' >"$d/.claude/settings.json"
+    Stop: [{hooks: [{type: "command", command: "echo mine"}]}],
+    SessionStart: [{hooks: [{type: "command", command: "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/session-start.sh\""}]}]}}' >"$d/.claude/settings.json"
 printf '[pre-merge]\nverify = "bash .claude/hooks/checks.sh full"\n' >"$d/.config/wt.toml"
 printf '# old\n\n## Commands\n- Full verify: make verify\n' >"$d/.claude/CLAUDE.md"
 printf -- '---\nname: verify\n---\nBuild and run.\n' >"$d/.claude/skills/verify/SKILL.md"
@@ -125,6 +126,7 @@ check "old: your env kept" jq -e '.env.A == "1"' "$s"
 check "old: your hook kept" jq -e 'any(.hooks.Stop[].hooks[]; .command == "echo mine")' "$s"
 check "old: checks.sh permission removed" jq -e '.permissions.allow == ["Bash(ls)"]' "$s"
 check "old: format.sh hook removed" bash -c '! grep -q format.sh "$1"' _ "$s"
+check "old: dead hook removed" bash -c '! grep -q session-start.sh "$1"' _ "$s"
 check "old: hk hooks added once" jq -e '[.hooks.Stop[].hooks[] | select(.command | startswith("HK_PROFILE=stop"))] | length == 1' "$s"
 check "old: scripts moved to backups" test ! -e "$d/.claude/hooks/checks.sh" -a -e "$d/.claude/hooks/checks.sh.oneai-bak"
 check "old: wt.toml verify runs hk" grep -q 'verify = "hk check --all -p stop -p slow"' "$d/.config/wt.toml"

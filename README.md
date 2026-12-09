@@ -85,7 +85,8 @@ asks. A skill named `verify` or `simplify` (in `$CLAUDE_CONFIG_DIR` or the proje
 `disable-model-invocation: true`, so Claude doesn't run it before every commit.
 
 Projects set up with oneai 0.3: `oneai --init` offers to remove `.claude/hooks/checks.sh`,
-`format.sh`, `stop-check.sh` and the lines that use them.
+`format.sh`, `stop-check.sh` and the lines that use them. In any project it also offers to remove
+hook entries in `.claude/settings.json` whose `.claude/hooks/` script no longer exists.
 
 ## Development
 

@@ -69,7 +69,7 @@ Usage:
   oneai -h | --help         This help;  -V | --version
 
 --init writes (from $FILES):
-  files/project/*           to DIR/.claude/ (.worktreeinclude, wt.toml, .mcp.json: to DIR/)
+  files/project/*           to DIR/.claude/ (.worktreeinclude, wt.toml: to DIR/)
   files/state/*             to <main checkout>/.oneai/ (git-ignored)
   *.template files are created once ({{PROJECT}} filled in), then yours to edit;
   other files are kept equal to oneai's copy (diff + question)
@@ -351,7 +351,6 @@ each_file() {
         esac
         target="$WORKTRUNK_PROJECT_CONFIG_PATH"
         ;;
-      .mcp.json) is_frontend "$ROOT" || continue ;;
       *) target=".claude/$target" ;;
     esac
     out="$tmp/$target"

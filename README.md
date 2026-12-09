@@ -75,7 +75,7 @@ other repo that has an `hk.pkl`. Hook changes take effect in a new Claude Code s
 | Source | Goes to | Notes |
 |---|---|---|
 | `files/global/` | `$CLAUDE_CONFIG_DIR` | helper agents, the hooks `prefer-builtin-tools.sh` and `hk-hook.sh` (registered in `settings.json` from `files/global/settings.json`), a marked workflow block in `CLAUDE.md` |
-| `files/project/` | `<project>/.claude/` | `CLAUDE.md`, `hooks/hk-fix.sh`, the hooks of `settings.json` (merged into yours). Exceptions that go to the project root: `.worktreeinclude`, `wt.toml` (to `$WORKTRUNK_PROJECT_CONFIG_PATH`, default `.config/wt.toml`), `.mcp.json` (frontends only) |
+| `files/project/` | `<project>/.claude/` | `CLAUDE.md`, `hooks/hk-fix.sh`, the hooks of `settings.json` (merged into yours). Exceptions that go to the project root: `.worktreeinclude`, `wt.toml` (to `$WORKTRUNK_PROJECT_CONFIG_PATH`, default `.config/wt.toml`) |
 | `files/hk/` | `<project>/hk.pkl` | one fragment per stack, joined once by `oneai --init` |
 | `files/state/` | `<project>/.oneai/` | `STATE.md`: goals, decisions, current work. Git-ignored |
 
